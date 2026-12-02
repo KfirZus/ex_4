@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_repo_config_loads() -> None:
     cfg = load_config(ROOT / "config.yaml")
-    assert cfg.backend is Backend.MOCK
+    assert cfg.backend is Backend.SIM
     assert cfg.timing.heartbeat_hz >= 20
     assert cfg.protocol.checksum_inputs == (9, 10, 11)
 

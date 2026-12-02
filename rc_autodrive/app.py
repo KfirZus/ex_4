@@ -12,8 +12,9 @@ import time
 from dataclasses import dataclass
 
 from rc_autodrive.config import AppConfig
+from rc_autodrive.control.lane_pilot import LanePilot
 from rc_autodrive.control.loop import ControlLoop
-from rc_autodrive.control.pilot import HoldPilot, Pilot
+from rc_autodrive.control.pilot import Pilot
 from rc_autodrive.control.race import RaceState
 from rc_autodrive.hal import create_backend
 from rc_autodrive.models import STEERING_STRAIGHT, DriveCommand, Mode
@@ -43,7 +44,8 @@ class App:
         self.sender = CommandSender(self.drive, cfg.timing.heartbeat_hz, cfg.safety)
         self.watchdog = Watchdog(cfg.safety, self.sender, self.camera.buffer, self._on_trip)
         self.recorder = CsvRecorder(cfg.logging.record_dir)
-        self.loop = ControlLoop(self.camera.buffer, pilot or HoldPilot(), self.race,
+        pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)
 
@@ -158,23 +160,26 @@ class App:
         return summary
 
     def _draw(self) -> None:
-        import cv2 as _cv2
+        import cv2
+
+        from rc_autodrive.telemetry.overlay import draw_overlay
         status = self.loop.status
         if status.frame is None:
             return
         race = self.race.snapshot()
-        img = _cv2.resize(status.frame.image, (640, 480))
+        geo = status.pilot.geometry if status.pilot else None
+        slope = status.pilot.debug.get("slope", 0.0) if status.pilot else 0.0
         lines = [
-            f"mode {race.mode.value}  time left {race.time_left_s:4.1f}s",
-            f"wheel {status.command.steering:5.1f}  speed {status.command.speed:5.1f}%",
-            f"straight {race.straight_speed}%  turn {race.turn_speed}%",
-            f"frame age {status.frame_age_ms:4.0f}ms  proc {status.proc_ms:4.1f}ms",
-            f"line {'found' if status.pilot and status.pilot.line_found else 'not found'}"
-            + (f"  STOP: {self.watchdog.tripped.value}" if self.watchdog.tripped else ""),
+            f"{race.mode.value}  {race.time_left_s:4.1f}s left  straight {race.straight_speed}% turn {race.turn_speed}%",
+            f"slope {slope:+.2f}  age {status.frame_age_ms:3.0f}ms  proc {status.proc_ms:4.1f}ms"
+            + ("" if status.pilot and status.pilot.line_found else "  NO LINE"),
         ]
-        for i, text in enumerate(lines):
-            _cv2.putText(img, text, (8, 22 + 22 * i), _cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                         (0, 255, 255), 1, _cv2.LINE_AA)
-        _cv2.putText(img, KEY_GUIDE, (8, 470), _cv2.FONT_HERSHEY_SIMPLEX, 0.38,
-                     (255, 255, 255), 1, _cv2.LINE_AA)
-        _cv2.imshow("RC Auto-Driver", img)
+        status_lines = getattr(self.camera, "status_lines", None)
+        if callable(status_lines):
+            lines += status_lines()
+        if self.watchdog.tripped:
+            lines.append(f"STOPPED: {self.watchdog.tripped.value}")
+        img = draw_overlay(status.frame.image, geo, status.command, lines)
+        cv2.putText(img, KEY_GUIDE, (8, img.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.imshow("RC Auto-Driver", img)

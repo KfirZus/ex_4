@@ -70,16 +70,20 @@ ex_4/
       protocol.py             16-byte packet builder (pure, tested)
       udp_car.py              real car: RTSP reader thread + UDP sender
       mock.py                 no hardware: synthetic camera, recorded commands
-      sim.py                  3D simulator backend (SRS 8) - placeholder
+      sim.py                  3D simulator backend (SRS 8) -> rc_autodrive/sim/
     safety/
       heartbeat.py            20 Hz command sender with a neutral latch
       watchdog.py             loop / frame / heartbeat / e-stop failsafe
     control/
       loop.py                 frame-driven main loop
       race.py                 mode, 60 s timer, live speed settings
-      pilot.py                Pilot interface; HoldPilot placeholder
-    perception/               center-line detection - next milestone
+      pilot.py                Pilot interface; HoldPilot (keeps the car still)
+      lane_pilot.py           lane following: PD + slope steering, slope-based speed
+    perception/lane.py        center-line detection, look-ahead row from camera geometry
+    sim/                      3D simulator: track, camera ray-caster, car model, world, benchmark
     telemetry/recorder.py     CSV: time, frame, wheel, speed (+ debug columns)
+    telemetry/overlay.py      yellow lane center + wheel % and speed
+  tracks/                     simulator tracks (centerline points)
   tests/                      pytest, runs on the mock backend
   docs/architecture.md        this file
 ```

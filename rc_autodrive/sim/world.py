@@ -1,0 +1,102 @@
+"""Simulated world: track + car + camera + WiFi delays + lap scoring.
+
+``SimWorld`` advances in fixed steps and can run faster than real time for
+benchmarks (SRS SIM-13). Video and command delays model the WiFi link
+(SIM-8). Lap counting and lane-exit detection are for benchmarks only
+(SIM-12); real races are still counted by the observer.
+"""
+
+from __future__ import annotations
+
+import collections
+from dataclasses import dataclass
+
+import numpy as np
+import numpy.typing as npt
+
+from rc_autodrive.config import AppConfig
+from rc_autodrive.models import DriveCommand
+from rc_autodrive.sim.camera import FpvCamera
+from rc_autodrive.sim.car_model import BicycleCar
+from rc_autodrive.sim.track import Track
+
+
+@dataclass
+class Score:
+    laps: int = 0
+    time_s: float = 0.0
+    out_of_lane_s: float = 0.0
+    max_offset_m: float = 0.0
+    sum_abs_offset: float = 0.0
+    sum_speed: float = 0.0
+    samples: int = 0
+    lap_times: list[float] | None = None
+
+    @property
+    def mean_offset_m(self) -> float:
+        return self.sum_abs_offset / self.samples if self.samples else 0.0
+
+    @property
+    def mean_speed_mps(self) -> float:
+        return self.sum_speed / self.samples if self.samples else 0.0
+
+
+class SimWorld:
+    def __init__(self, cfg: AppConfig, track: Track | None = None, seed: int = 2) -> None:
+        self.cfg = cfg
+        self.track = track or Track.build(cfg.sim)
+        x, y, yaw = self.track.start_pose()
+        self.car = BicycleCar(cfg.car, x, y, yaw)
+        self.camera = FpvCamera(cfg.camera, cfg.sim, cfg.timing.processing_size, seed)
+        self.time_s = 0.0
+        self.score = Score(lap_times=[])
+        self._commands: collections.deque[tuple[float, DriveCommand]] = collections.deque()
+        self._applied = DriveCommand.neutral()
+        self._progress_idx, _ = self.track.nearest(x, y)
+        self._dist_since_lap = 0.0
+        self._last_lap_t = 0.0
+        self.offset_m = 0.0
+
+    # -- commands with WiFi delay ---------------------------------------------
+    def send(self, command: DriveCommand) -> None:
+        self._commands.append((self.time_s + self.cfg.sim.command_delay_s, command))
+
+    def _current_command(self) -> DriveCommand:
+        while self._commands and self._commands[0][0] <= self.time_s:
+            self._applied = self._commands.popleft()[1]
+        return self._applied
+
+    # -- physics + scoring -------------------------------------------------------
+    def step(self, dt: float) -> None:
+        self.car.step(self._current_command(), dt)
+        self.time_s += dt
+        st = self.car.state
+        idx, offset = self.track.nearest(st.x, st.y)
+        n = len(self.track.center)
+        delta = (idx - self._progress_idx + n // 2) % n - n // 2  # signed index step
+        self._progress_idx = idx
+        step_m = self.track.length_m / n
+        self._dist_since_lap += delta * step_m
+        if self._dist_since_lap >= self.track.length_m:
+            self._dist_since_lap -= self.track.length_m
+            self.score.laps += 1
+            assert self.score.lap_times is not None
+            self.score.lap_times.append(self.time_s - self._last_lap_t)
+            self._last_lap_t = self.time_s
+        self.offset_m = offset
+        sc = self.score
+        sc.time_s = self.time_s
+        sc.samples += 1
+        sc.sum_abs_offset += abs(offset)
+        sc.sum_speed += st.speed_mps
+        sc.max_offset_m = max(sc.max_offset_m, abs(offset))
+        if abs(offset) > self.track.half_width_m:
+            sc.out_of_lane_s += dt
+
+    def render(self) -> npt.NDArray[np.uint8]:
+        st = self.car.state
+        return self.camera.render(self.track, st.x, st.y, st.yaw)
+
+    @property
+    def out_of_lane(self) -> bool:
+        return abs(self.offset_m) > self.track.half_width_m

@@ -1,0 +1,8 @@
+# Simple oval: two straights and two left turns.
+points:
+  - [0.0, 0.0]
+  - [2.0, 0.0]
+  - [2.7, 0.7]
+  - [2.0, 1.4]
+  - [0.0, 1.4]
+  - [-0.7, 0.7]
