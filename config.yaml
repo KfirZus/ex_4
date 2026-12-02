@@ -1,0 +1,54 @@
+# =============================================================================
+#  RC Auto-Driver configuration -- every tuning value lives here (SRS NFR-10).
+#  Change numbers here, never in the code. Units are written next to each key.
+# =============================================================================
+
+# Which "car" to drive:
+#   mock -> no hardware; fake camera + recorded commands (test on any PC)
+#   udp  -> the real Tech FPV Car over its WiFi (RTSP video + UDP packets)
+#   sim  -> 3D simulator (SRS section 8; not built yet)
+backend: mock
+
+network:
+  car_ip: 172.16.11.1
+  control_port: 23458          # UDP port the car listens on
+  rtsp_url: rtsp://172.16.11.1/live/ch00_1
+  connect_timeout_s: 5.0       # SRS T-1: video must appear within 5 s
+
+protocol:
+  # 16-byte drive packet template from naomital/my-car-control.
+  base_packet_hex: "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+  steering_offset: 9
+  throttle_offset: 10
+  checksum_offset: 14
+  checksum_inputs: [9, 10, 11]   # checksum = XOR of these bytes
+  steering_full_left: 0x40       # steering value 0
+  steering_center: 0x80          # steering value 50
+  steering_full_right: 0xC0      # steering value 100
+  invert_steering: false         # SRS FR-42: flip if the car turns the wrong way
+  throttle_stop: 0x80
+  throttle_max: 0xC0             # ASSUMPTION: byte for speed 100 %. Verify on the car.
+
+timing:
+  heartbeat_hz: 20.0             # SRS NFR-3: re-send the command >= 20 times/s
+  max_frame_age_ms: 100          # SRS FR-36: older frames are skipped
+  processing_size: [320, 240]    # SRS FR-2: frames are resized to this (w, h)
+
+safety:
+  watchdog_hz: 50.0              # how often the watchdog checks (every 20 ms)
+  loop_stall_timeout_s: 0.30     # main loop silent this long -> stop the car
+  frame_timeout_s: 1.0           # no new frame this long -> stop (SRS FR-4, FR-13)
+  stop_burst_count: 10           # SRS FR-30: send stop-and-center several times
+  stop_burst_interval_s: 0.02    # 10 x 20 ms = 0.2 s, inside SRS NFR-6 (0.5 s)
+
+race:
+  duration_s: 60.0               # SRS FR-26/27
+  straight_speed: 60             # % of throttle range; changed live with keys 1/2
+  turn_speed: 35                 # %; keys 3/4; never above straight_speed (FR-23)
+  speed_step: 5                  # % per key press
+  speeds_file: speeds.json       # SRS FR-24: last tuned speeds are saved here
+
+logging:
+  level: INFO
+  json: false                    # true -> one JSON object per log line
+  record_dir: runs               # CSV logs and recordings go here
