@@ -1,24 +1,27 @@
 """Pilot interface: turns a frame into a drive command.
 
-The lane-following pilot (SRS 4.2 to 4.5, 4.9) arrives in the next milestone.
-Until then ``HoldPilot`` keeps the car still, so the loop, watchdog and race
-flow can be tested end to end without the car ever moving on its own.
+``LanePilot`` (control/lane_pilot.py) is the real one. ``HoldPilot`` keeps the
+car still and is used to test the loop and safety parts on their own.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame
+
+if TYPE_CHECKING:
+    from rc_autodrive.perception.lane import LaneGeometry
 
 
 @dataclass(frozen=True)
 class PilotOutput:
     command: DriveCommand
     line_found: bool = False
-    debug: dict[str, float] = field(default_factory=dict)  # slope, error, ... for the overlay
+    debug: dict[str, float] = field(default_factory=dict)  # slope, error, ... for the screen
+    geometry: "LaneGeometry | None" = None                 # detected line, for the overlay
 
 
 class Pilot(Protocol):

@@ -6,8 +6,8 @@
 # Which "car" to drive:
 #   mock -> no hardware; fake camera + recorded commands (test on any PC)
 #   udp  -> the real Tech FPV Car over its WiFi (RTSP video + UDP packets)
-#   sim  -> 3D simulator (SRS section 8; not built yet)
-backend: mock
+#   sim  -> 3D simulator (SRS section 8): car drives itself on a virtual track
+backend: sim
 
 network:
   car_ip: 172.16.11.1
@@ -52,3 +52,59 @@ logging:
   level: INFO
   json: false                    # true -> one JSON object per log line
   record_dir: runs               # CSV logs and recordings go here
+
+# --- Camera on the car (used by the simulator and by the pilot's look-ahead) ---
+# ASSUMED values: measure them from the course FPV video (SOW WP-1.2).
+camera:
+  height_m: 0.09                 # lens height above the floor
+  pitch_deg: 18.0                # tilted down from horizontal
+  hfov_deg: 100.0                # horizontal field of view
+
+# --- Car motion limits (simulator, SRS SIM-6). ASSUMED until measured. ---
+car:
+  wheelbase_m: 0.10
+  max_steer_deg: 28.0            # wheel angle at steering 0 or 100
+  max_speed_mps: 1.6             # speed at 100 %
+  accel_mps2: 3.0
+  steer_rate_dps: 400.0          # how fast the steering servo turns
+
+# --- Lane-following pilot (SRS 4.2 to 4.5, 4.9) ---
+pilot:
+  line_threshold: 160            # gray level 0-255; brighter = line (FR-6)
+  near_roi: [0.62, 1.0]          # near ROI rows as fractions of frame height (FR-5)
+  lookahead_min_row: 0.30        # highest row the look-ahead may move to (FR-49)
+  max_jump_px: 18                # line tracking: max sideways step between rows
+  min_points: 8                  # fewer line pixels than this = line not found
+  kp: 55.0                       # steering per unit of normalised error (FR-14)
+  kd: 8.0                        # damping on the error change
+  k_slope: 22.0                  # steering per unit of turn slope (turn early)
+  slope_straight: 0.15           # |slope| below this = straight (FR-17)
+  slope_sharp: 0.60              # |slope| above this = sharp turn (FR-18)
+  straight_hold_frames: 4        # frames below threshold before speeding up (FR-19)
+  lost_hold_frames: 5            # keep last steering this many frames (FR-10)
+  lost_stop_s: 1.0               # line lost this long -> stop (FR-13)
+  latency_s: 0.15                # end-to-end latency, measure it (FR-46)
+  lookahead_margin_m: 0.20       # added to speed x latency (FR-47)
+
+# --- 3D simulator (SRS section 8) ---
+sim:
+  track: default                 # default | oval | path to a .yaml with centerline points
+  lane_half_width_m: 0.22        # center line to outer boundary
+  line_width_m: 0.018
+  boundary_width_m: 0.018
+  dash_m: 0.10                   # dash length of the center line
+  gap_m: 0.08                    # gap between dashes
+  floor_bgr: [60, 62, 66]        # colors in OpenCV order (blue, green, red)
+  line_bgr: [235, 235, 235]
+  boundary_bgr: [235, 235, 235]
+  wall_bgr: [150, 160, 170]
+  fps: 25.0                      # camera frame rate
+  physics_hz: 200.0
+  supersample: 2                 # render bigger then shrink: smoother far lines
+  video_delay_s: 0.08            # WiFi video delay (SIM-8)
+  command_delay_s: 0.04          # WiFi command delay (SIM-8)
+  blur_px: 0.8                   # image effects like the real stream (SIM-9)
+  noise_std: 4.0
+  jpeg_quality: 70               # 0 = off
+  shake_deg: 0.4                 # small camera pitch shake (SIM-7)
+  floor_texture_noise: 6.0

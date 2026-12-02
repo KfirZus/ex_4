@@ -87,6 +87,75 @@ class LoggingConfig:
 
 
 @dataclass(frozen=True)
+class CameraConfig:
+    """The real car's camera. The sim renders with it; the pilot uses it to
+    turn a look-ahead distance into a frame row (SRS FR-48). ASSUMED values
+    until measured from the course FPV video (SOW WP-1.2)."""
+
+    height_m: float = 0.09
+    pitch_deg: float = 18.0
+    hfov_deg: float = 100.0
+
+
+@dataclass(frozen=True)
+class CarConfig:
+    """Car motion limits (SRS SIM-6). ASSUMED until measured on the car."""
+
+    wheelbase_m: float = 0.10
+    max_steer_deg: float = 28.0
+    max_speed_mps: float = 1.6
+    accel_mps2: float = 3.0
+    steer_rate_dps: float = 400.0
+
+
+@dataclass(frozen=True)
+class PilotConfig:
+    """Lane-following tuning (SRS 4.2 to 4.5, 4.9)."""
+
+    line_threshold: int = 160
+    near_roi: tuple[float, float] = (0.62, 1.0)
+    lookahead_min_row: float = 0.30
+    max_jump_px: int = 18
+    min_points: int = 8
+    kp: float = 55.0
+    kd: float = 8.0
+    k_slope: float = 22.0
+    slope_straight: float = 0.15
+    slope_sharp: float = 0.60
+    straight_hold_frames: int = 4
+    lost_hold_frames: int = 5
+    lost_stop_s: float = 1.0
+    latency_s: float = 0.15
+    lookahead_margin_m: float = 0.20
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    """3D simulator (SRS section 8)."""
+
+    track: str = "default"
+    lane_half_width_m: float = 0.22
+    line_width_m: float = 0.018
+    boundary_width_m: float = 0.018
+    dash_m: float = 0.10
+    gap_m: float = 0.08
+    floor_bgr: tuple[int, int, int] = (60, 62, 66)
+    line_bgr: tuple[int, int, int] = (235, 235, 235)
+    boundary_bgr: tuple[int, int, int] = (235, 235, 235)
+    wall_bgr: tuple[int, int, int] = (150, 160, 170)
+    fps: float = 25.0
+    physics_hz: float = 200.0
+    supersample: int = 2
+    video_delay_s: float = 0.08
+    command_delay_s: float = 0.04
+    blur_px: float = 0.8
+    noise_std: float = 4.0
+    jpeg_quality: int = 70
+    shake_deg: float = 0.4
+    floor_texture_noise: float = 6.0
+
+
+@dataclass(frozen=True)
 class AppConfig:
     backend: Backend = Backend.MOCK
     network: NetworkConfig = field(default_factory=NetworkConfig)
@@ -95,6 +164,10 @@ class AppConfig:
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     race: RaceConfig = field(default_factory=RaceConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    car: CarConfig = field(default_factory=CarConfig)
+    pilot: PilotConfig = field(default_factory=PilotConfig)
+    sim: SimConfig = field(default_factory=SimConfig)
 
 
 def _section(cls: type, raw: Any, name: str) -> Any:
@@ -108,7 +181,8 @@ def _section(cls: type, raw: Any, name: str) -> Any:
     if unknown:
         raise ConfigError(f"unknown key(s) in '{name}': {sorted(unknown)}")
     values = dict(raw)
-    for key in ("checksum_inputs", "processing_size"):
+    for key in ("checksum_inputs", "processing_size", "near_roi", "floor_bgr",
+                "line_bgr", "boundary_bgr", "wall_bgr"):
         if key in values:
             values[key] = tuple(values[key])
     return cls(**values)
@@ -139,6 +213,12 @@ def validate(cfg: AppConfig) -> None:
     for name in ("straight_speed", "turn_speed"):
         if not 0 <= getattr(r, name) <= 100:
             raise ConfigError(f"race.{name} must be 0..100 %")
+    if not 0.0 < cfg.camera.pitch_deg < 89.0 or cfg.camera.height_m <= 0:
+        raise ConfigError("camera: need 0 < pitch_deg < 89 and height_m > 0")
+    if not 0.0 <= cfg.pilot.near_roi[0] < cfg.pilot.near_roi[1] <= 1.0:
+        raise ConfigError("pilot.near_roi must be (top, bottom) fractions, top < bottom")
+    if cfg.sim.supersample < 1:
+        raise ConfigError("sim.supersample must be >= 1")
     if r.turn_speed > r.straight_speed:
         raise ConfigError("race.turn_speed must not exceed straight_speed (SRS FR-23)")
 
@@ -155,6 +235,7 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
     sections = {
         "network": NetworkConfig, "protocol": ProtocolConfig, "timing": TimingConfig,
         "safety": SafetyConfig, "race": RaceConfig, "logging": LoggingConfig,
+        "camera": CameraConfig, "car": CarConfig, "pilot": PilotConfig, "sim": SimConfig,
     }
     unknown = set(raw) - set(sections) - {"backend"}
     if unknown:
