@@ -1,0 +1,140 @@
+# Profile for the REAL track: black lines printed on white paper, seen by the
+# No. 6401's low camera (from the course videos). Run with
+#   python -m rc_autodrive --config config.paper.yaml
+#   python -m rc_autodrive.sim.benchmark --config config.paper.yaml --track paper_loop
+# config.yaml stays the dark-road simulator profile.
+# =============================================================================
+#  RC Auto-Driver configuration -- every tuning value lives here (SRS NFR-10).
+#  Change numbers here, never in the code. Units are written next to each key.
+# =============================================================================
+
+# Which "car" to drive:
+#   mock -> no hardware; fake camera + recorded commands (test on any PC)
+#   udp  -> the real Tech FPV Car over its WiFi (RTSP video + UDP packets)
+#   sim  -> 3D simulator (SRS section 8): car drives itself on a virtual track
+backend: sim
+
+network:
+  car_ip: 172.16.11.1
+  control_port: 23458          # UDP port the car listens on
+  rtsp_url: rtsp://172.16.11.1/live/ch00_1
+  connect_timeout_s: 5.0       # SRS T-1: video must appear within 5 s
+
+protocol:
+  # 16-byte drive packet template from naomital/my-car-control.
+  base_packet_hex: "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+  steering_offset: 9
+  throttle_offset: 10
+  checksum_offset: 14
+  checksum_inputs: [9, 10, 11]   # checksum = XOR of these bytes
+  steering_full_left: 0x40       # steering value 0
+  steering_center: 0x80          # steering value 50
+  steering_full_right: 0xC0      # steering value 100
+  invert_steering: false         # SRS FR-42: flip if the car turns the wrong way
+  throttle_stop: 0x80
+  throttle_max: 0xC0             # ASSUMPTION: byte for speed 100 %. Verify on the car.
+
+timing:
+  heartbeat_hz: 20.0             # SRS NFR-3: re-send the command >= 20 times/s
+  max_frame_age_ms: 100          # SRS FR-36: older frames are skipped
+  processing_size: [320, 180]    # SRS FR-2: 16:9 like the car's 1280x720 stream, so pixels stay square
+
+safety:
+  watchdog_hz: 50.0              # how often the watchdog checks (every 20 ms)
+  loop_stall_timeout_s: 0.30     # main loop silent this long -> stop the car
+  frame_timeout_s: 1.0           # no new frame this long -> stop (SRS FR-4, FR-13)
+  stop_burst_count: 10           # SRS FR-30: send stop-and-center several times
+  stop_burst_interval_s: 0.02    # 10 x 20 ms = 0.2 s, inside SRS NFR-6 (0.5 s)
+  # No. 6401: 3.7 V 100 mAh LiPo + 0610 coreless motor. A full-throttle step
+  # draws a current spike that sags the tiny cell and can reset the WiFi/camera
+  # board, so throttle rises at most this many % per second (0 -> 35 % in
+  # ~0.18 s). Throttle drops and stops are never ramped.
+  throttle_ramp_pct_per_s: 200.0
+
+race:
+  duration_s: 60.0               # SRS FR-26/27
+  straight_speed: 60             # % of throttle range; changed live with keys 1/2
+  turn_speed: 35                 # %; keys 3/4; never above straight_speed (FR-23)
+  speed_step: 5                  # % per key press
+  speeds_file: speeds.json       # SRS FR-24: last tuned speeds are saved here
+
+logging:
+  level: INFO
+  json: false                    # true -> one JSON object per log line
+  record_dir: runs               # CSV logs and recordings go here
+
+# --- Camera on the car (used by the simulator and by the pilot's look-ahead) ---
+# Camera of the No. 6401, measured from its FPV video on the paper track:
+# the horizon sits at mid-frame (pitch about 0) and the lane edge is about
+# 1.6 lens heights from the center line. The lens height itself is ASSUMED
+# (the car is 3.9 cm tall); every simulated size below scales with it.
+camera:
+  height_m: 0.03                 # lens height above the floor (ASSUMED, see above)
+  pitch_deg: 0.0                 # horizon at mid-frame in the FPV video
+  hfov_deg: 100.0                # horizontal field of view (ASSUMED; the real lens is a fisheye)
+
+# --- Car motion limits (simulator + pilot look-ahead, SRS SIM-6) ---
+# No. 6401 specs: top speed 3 km/h (gears 1.7 / 2.5 / 3 km/h), 0610 coreless
+# motor, 3.7 V 100 mAh LiPo, about 15 min per charge. Speed drops as the
+# battery runs down, so tune speeds on a full charge.
+car:
+  wheelbase_m: 0.045             # ASSUMED from the 6.8 cm body; measure axle to axle
+  max_steer_deg: 28.0            # ASSUMED wheel angle at steering 0 or 100
+  max_speed_mps: 0.83            # 3 km/h, the fastest gear. Which gear the UDP throttle maps to is unverified
+  accel_mps2: 2.0                # tiny coreless motor: gentler than a hobby car
+  steer_rate_dps: 400.0          # how fast the steering servo turns
+
+# --- Lane-following pilot (SRS 4.2 to 4.5, 4.9) ---
+pilot:
+  line_color: dark               # black lines on white paper
+  line_threshold: 100            # gray level 0-255; darker = line (paper is about 170-220)
+  near_roi: [0.62, 1.0]          # near ROI rows as fractions of frame height (FR-5)
+  lookahead_min_row: 0.55        # just below the horizon (mid-frame): never look at the room
+  max_jump_px: 18                # line tracking: max sideways step between rows
+  max_line_px: 30                # wider dark runs are floor beyond the paper, not a line
+  require_dashes: true           # the center line is dashed, the edges are solid: never follow an edge
+  max_dash_m: 0.07               # course videos: dash blobs 0.3-2.8 cm (two blurred together up to 6), edge lines 8-45 cm
+  max_dash_px: 40               # far away (coarse floor scale) a blob over 40 px across is an edge line
+  paper_min_gray: 105            # measured: 95% of real dash points have paper >= 100 beside them
+  min_points: 8                  # fewer line pixels than this = line not found
+  kp: 55.0                       # steering per unit of normalised error (FR-14)
+  kd: 8.0                        # damping on the error change
+  k_slope: 22.0                  # steering per unit of turn slope (turn early)
+  slope_straight: 0.15           # |slope| below this = straight (FR-17)
+  slope_sharp: 0.60              # |slope| above this = sharp turn (FR-18)
+  straight_hold_frames: 4        # frames below threshold before speeding up (FR-19)
+  lost_hold_frames: 5            # keep last steering this many frames (FR-10)
+  lost_stop_s: 1.0               # line lost this long -> stop (FR-13)
+  latency_s: 0.20               # end-to-end delay, MEASURE IT (FR-46). pursuit replays the commands
+                                 # of the last latency_s; in sim it holds for real delays 0.12-0.24 s
+  lookahead_margin_m: 0.10       # added to speed x latency (FR-47); about 2 lane half-widths
+  steering_law: pursuit          # floor-projected pure pursuit: needed for the level, low lens
+  pursuit_max_fit_m: 0.45        # line points farther than this are too small to trust
+  curv_straight: 1.5             # 1/m: gentler than a 0.67 m radius = straight speed
+  curv_sharp: 5.0                # 1/m: tighter than a 0.2 m radius = turn speed
+
+# --- 3D simulator (SRS section 8) ---
+sim:
+  track: paper_loop              # paper_loop | paper_s | paper_hairpin
+  lane_half_width_m: 0.048       # center line to outer boundary (1.6 x lens height)
+  line_width_m: 0.005
+  boundary_width_m: 0.005
+  dash_m: 0.020                  # dash length of the center line (estimated from the video)
+  gap_m: 0.016                   # gap between dashes
+  floor_bgr: [70, 85, 100]       # dark wood floor around the mat (blue, green, red)
+  line_bgr: [30, 30, 30]          # black tape
+  boundary_bgr: [30, 30, 30]
+  wall_bgr: [200, 200, 195]       # white lecture room
+  fps: 25.0                      # camera frame rate
+  physics_hz: 200.0
+  supersample: 2                 # render bigger then shrink: smoother far lines
+  video_delay_s: 0.08            # WiFi video delay (SIM-8)
+  command_delay_s: 0.04          # WiFi command delay (SIM-8)
+  blur_px: 0.8                   # image effects like the real stream (SIM-9)
+  noise_std: 4.0
+  jpeg_quality: 70               # 0 = off
+  shake_deg: 0.4                 # small camera pitch shake (SIM-7)
+  floor_texture_noise: 6.0
+  mat_bgr: [215, 205, 195]       # the white paper, slightly blue in the stream
+  mat_margin_m: 0.04             # paper sheet edge beyond the outermost line
+  texture_m_per_px: 0.001        # 1 mm: the lines are only 4 mm wide

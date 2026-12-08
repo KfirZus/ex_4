@@ -81,12 +81,26 @@ class RaceState:
             self._mode = mode
 
     def toggle_manual(self) -> Mode:
+        """M key. During a race: auto <-> manual (the race timer keeps running).
+
+        Before a race or after a stop: enter free manual driving with no race
+        timer, and M again goes back to waiting. Without this the operator
+        could not drive by hand before pressing G.
+        """
         with self._lock:
             if self._mode is Mode.AUTO:
                 self._mode = Mode.MANUAL
             elif self._mode is Mode.MANUAL:
-                self._mode = Mode.AUTO
+                self._mode = Mode.AUTO if self._started_at is not None else Mode.WAITING
+            else:  # WAITING or STOPPED
+                self._mode = Mode.MANUAL
+                self._started_at = None  # free driving: no race timer
             return self._mode
+
+    @property
+    def race_running(self) -> bool:
+        with self._lock:
+            return self._started_at is not None and self._mode in (Mode.AUTO, Mode.MANUAL)
 
     def timer_expired(self, now: float | None = None) -> bool:
         with self._lock:

@@ -76,3 +76,49 @@ def test_keys_emergency_stop_and_speeds(tmp_path: Path) -> None:
     assert app.watchdog.tripped is TripReason.EMERGENCY_STOP
     assert app.handle_key(ord("q")) is False
     app.recorder.close()
+
+
+def test_manual_before_race_moves_car(tmp_path: Path) -> None:
+    """M before G: free manual driving, W moves the car, M again stops it."""
+    app = App(cfg(tmp_path), pilot=StraightPilot())
+    app._start_threads()  # noqa: SLF001
+    try:
+        time.sleep(0.2)
+        assert app.sender.current().is_neutral            # waiting: still
+        app.handle_key(ord("m"))
+        assert app.race.snapshot().mode is Mode.MANUAL
+        app.handle_key(ord("w"))
+        app.handle_key(ord("d"))
+        time.sleep(0.3)
+        sent = app.sender.current()
+        assert sent.speed > 0 and sent.steering > 50
+        assert app.watchdog.tripped is None               # no race timer, no trip
+        app.handle_key(ord("m"))
+        assert app.race.snapshot().mode is Mode.WAITING
+        assert app.sender.current().is_neutral
+    finally:
+        app._shutdown()  # noqa: SLF001
+
+
+def test_manual_after_emergency_stop(tmp_path: Path) -> None:
+    app = App(cfg(tmp_path), pilot=StraightPilot())
+    app._start_threads()  # noqa: SLF001
+    try:
+        app.handle_key(ord("m"))
+        app.handle_key(ord("x"))
+        assert app.race.snapshot().mode is Mode.STOPPED
+        app.handle_key(ord("m"))
+        app.handle_key(ord("w"))
+        time.sleep(0.3)
+        assert app.sender.current().speed > 0
+    finally:
+        app._shutdown()  # noqa: SLF001
+
+
+def test_hebrew_layout_keys() -> None:
+    from rc_autodrive.app import key_to_char
+    assert key_to_char(ord("צ")) == "m"           # Unicode code
+    assert key_to_char(0xF6) == "m"               # Windows-1255 byte for צ
+    assert key_to_char(ord("ע")) == "g"
+    assert key_to_char(ord("M")) == "m"
+    assert key_to_char(0x100000 | ord("w")) == "w"  # NumLock bit

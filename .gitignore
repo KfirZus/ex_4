@@ -225,3 +225,8 @@ __marimo__/
 # RC Auto-Driver run output
 runs/
 speeds.json
+
+# Course / test videos (large; keep them out of git)
+*.mp4
+*.avi
+*.mov

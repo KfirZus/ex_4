@@ -1,0 +1,26 @@
+# Paper-mat track with a tight U-turn loop, like the round inner loop in the
+# No. 6401 test videos. Use with config.paper.yaml. Sizes are estimates; the
+# loop is the tightest part (centerline radius about 0.15 m).
+points:
+  - [0.00, 0.00]
+  - [0.80, 0.00]
+  - [1.40, 0.00]
+  - [1.65, 0.10]
+  - [1.75, 0.35]
+  - [1.75, 0.80]
+  - [1.68, 1.05]
+  - [1.45, 1.15]
+  - [1.22, 1.05]
+  - [1.15, 0.80]
+  - [1.08, 0.55]
+  - [0.88, 0.45]
+  - [0.68, 0.55]
+  - [0.60, 0.80]
+  - [0.50, 1.05]
+  - [0.25, 1.15]
+  - [-0.20, 1.15]
+  - [-0.42, 1.05]
+  - [-0.50, 0.80]
+  - [-0.50, 0.35]
+  - [-0.42, 0.10]
+  - [-0.20, 0.00]

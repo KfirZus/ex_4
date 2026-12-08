@@ -26,6 +26,31 @@ log = logging.getLogger(__name__)
 KEY_GUIDE = "G start | X stop | M auto/manual | 1/2 straight -/+ | 3/4 turn -/+ | WASDC SPACE manual | P shot | Q quit"
 MANUAL_STEER_STEP = 5.0  # steering units per key press in manual mode
 
+# The same physical keys on the Hebrew keyboard layout, so the controls work
+# without switching the layout to English first (Alt+Shift).
+_HEBREW_KEYS = {
+    "ע": "g", "ס": "x", "צ": "m", "'": "w", "ש": "a", "ד": "s",
+    "ג": "d", "ב": "c", "פ": "p", "/": "q",
+}
+
+
+def key_to_char(key: int) -> str:
+    """Turn a cv2.waitKey code into a lowercase English key letter ('' if unknown).
+
+    With a Hebrew layout Windows reports the Hebrew letter, either as a
+    Unicode code (> 255) or as a Windows-1255 byte (0xE0..0xFA).
+    """
+    if key < 0:
+        return ""
+    key &= 0xFFFF  # some OpenCV builds add modifier bits (e.g. NumLock) above this
+    if key > 255:
+        ch = chr(key)
+    elif 0xE0 <= key <= 0xFA:
+        ch = bytes([key]).decode("cp1255", errors="ignore")
+    else:
+        ch = chr(key)
+    return _HEBREW_KEYS.get(ch, ch.lower())
+
 
 @dataclass
 class RunSummary:
@@ -63,9 +88,22 @@ class App:
     def emergency_stop(self) -> None:
         self.watchdog.trip(TripReason.EMERGENCY_STOP)
 
+    def toggle_manual(self) -> Mode:
+        """M key: switch auto/manual, or start/stop free manual driving."""
+        mode = self.race.toggle_manual()
+        if mode is Mode.MANUAL:
+            self.loop.set_manual(DriveCommand.neutral())  # never inherit an old speed
+            if not self.watchdog.armed:
+                self.watchdog.arm()  # releases the stop latch so manual keys move the car
+        elif mode is Mode.WAITING:
+            self.loop.set_manual(DriveCommand.neutral())
+            self.watchdog.disarm()   # back to standing still, latched neutral
+        log.info("mode", extra={"mode": mode.value})
+        return mode
+
     def handle_key(self, key: int) -> bool:
         """Apply one key press. Returns False when the operator wants to quit."""
-        ch = chr(key).lower() if 0 <= key < 256 else ""
+        ch = key_to_char(key)
         manual = self.loop.manual
         if key == 27 or ch == "q":
             return False
@@ -74,10 +112,10 @@ class App:
         elif ch == "x":
             self.emergency_stop()
         elif ch == "m":
-            log.info("mode", extra={"mode": self.race.toggle_manual().value})
-        elif ch in "12":
+            self.toggle_manual()
+        elif ch in ("1", "2"):
             self.race.adjust_straight(-1 if ch == "1" else 1)
-        elif ch in "34":
+        elif ch in ("3", "4"):
             self.race.adjust_turn(-1 if ch == "3" else 1)
         elif ch == "a":
             self.loop.set_manual(DriveCommand(manual.steering - MANUAL_STEER_STEP, manual.speed))
@@ -149,7 +187,7 @@ class App:
             while True:
                 self._draw()
                 key = cv2.waitKey(15)
-                if key != -1 and not self.handle_key(key & 0xFF):
+                if key != -1 and not self.handle_key(key):
                     break
         except KeyboardInterrupt:
             log.info("ctrl+c received")
@@ -169,8 +207,10 @@ class App:
         race = self.race.snapshot()
         geo = status.pilot.geometry if status.pilot else None
         slope = status.pilot.debug.get("slope", 0.0) if status.pilot else 0.0
+        free = race.mode is Mode.MANUAL and not self.race.race_running
+        timer = "free drive, no timer" if free else f"{race.time_left_s:4.1f}s left"
         lines = [
-            f"{race.mode.value}  {race.time_left_s:4.1f}s left  straight {race.straight_speed}% turn {race.turn_speed}%",
+            f"{race.mode.value}  {timer}  straight {race.straight_speed}% turn {race.turn_speed}%",
             f"slope {slope:+.2f}  age {status.frame_age_ms:3.0f}ms  proc {status.proc_ms:4.1f}ms"
             + ("" if status.pilot and status.pilot.line_found else "  NO LINE"),
         ]

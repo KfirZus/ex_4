@@ -20,6 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headless", action="store_true",
                         help="no window; start the race at once and run for --duration s")
     parser.add_argument("--duration", type=float, default=5.0, help="headless run time, s")
+    parser.add_argument("--track", help="simulator track, overrides sim.track (e.g. paper_hairpin)")
     args = parser.parse_args(argv)
 
     try:
@@ -27,9 +28,11 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    from dataclasses import replace
     if args.backend:
-        from dataclasses import replace
         cfg = replace(cfg, backend=Backend(args.backend))
+    if args.track:
+        cfg = replace(cfg, sim=replace(cfg.sim, track=args.track))
     setup_logging(cfg.logging.level, cfg.logging.json)
 
     from rc_autodrive.app import App

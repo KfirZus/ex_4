@@ -8,7 +8,8 @@ from rc_autodrive.safety import CommandSender, TripReason, Watchdog
 
 import numpy as np
 
-SAFETY = SafetyConfig(stop_burst_count=3, stop_burst_interval_s=0.001)
+# Ramp effectively off here: these tests check the latch, not the ramp.
+SAFETY = SafetyConfig(stop_burst_count=3, stop_burst_interval_s=0.001, throttle_ramp_pct_per_s=1e9)
 
 
 def make() -> tuple[MockDriveOutput, CommandSender, LatestFrameBuffer, Watchdog]:
@@ -62,3 +63,17 @@ def test_emergency_stop_latches_until_rearm() -> None:
     wd.arm()
     sender.set_command(DriveCommand(50, 60))
     assert sender.current().speed == 60 and wd.tripped is None
+
+
+def test_throttle_ramps_up_but_stops_instantly() -> None:
+    """Battery protection: throttle rises gradually, a stop is never delayed."""
+    sender = CommandSender(MockDriveOutput(), 20.0, SafetyConfig(throttle_ramp_pct_per_s=100.0))
+    sender.release()
+    sender.set_command(DriveCommand(50.0, 60.0))
+    first = sender.current().speed
+    assert first < 10.0                        # no jump straight to 60 %
+    time.sleep(0.3)
+    mid = sender.current().speed
+    assert first < mid < 60.0                  # rising at ~100 %/s
+    sender.set_command(DriveCommand(50.0, 0.0))
+    assert sender.current().speed == 0.0       # stop is immediate

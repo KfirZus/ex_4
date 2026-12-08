@@ -7,6 +7,12 @@ the command; this thread owns the sending.
 
 Why a latch: once the watchdog or the operator stops the car, nothing the
 control loop does may move it again until the operator re-arms with G.
+
+Why a throttle ramp: the car runs on a 3.7 V 100 mAh cell. A jump from stop
+to cruise throttle draws a current spike that can sag the battery and reset
+the WiFi/camera board, so throttle may only rise at
+``safety.throttle_ramp_pct_per_s``. Lowering the throttle or stopping is
+always immediate: the ramp never delays a stop.
 """
 
 from __future__ import annotations
@@ -30,6 +36,9 @@ class CommandSender:
         self._lock = threading.Lock()
         self._command = DriveCommand.neutral()
         self._latched = True  # start latched: the car stays still until G (FR-25)
+        self._ramp_rate = safety.throttle_ramp_pct_per_s
+        self._out_speed = 0.0                 # throttle actually sent, after the ramp
+        self._ramp_t = time.monotonic()
         self._last_beat = time.monotonic()
         self._running = threading.Event()
         self._thread: threading.Thread | None = None
@@ -49,9 +58,19 @@ class CommandSender:
             return self._last_beat
 
     def current(self) -> DriveCommand:
-        """The command actually going to the car right now."""
+        """The command actually going to the car right now (latch and ramp applied)."""
         with self._lock:
-            return DriveCommand.neutral() if self._latched else self._command
+            now = time.monotonic()
+            dt, self._ramp_t = now - self._ramp_t, now
+            if self._latched:
+                self._out_speed = 0.0
+                return DriveCommand.neutral()
+            target = self._command.speed
+            if target <= self._out_speed:
+                self._out_speed = target          # slowing down / stopping: no delay
+            else:
+                self._out_speed = min(target, self._out_speed + self._ramp_rate * dt)
+            return DriveCommand(self._command.steering, self._out_speed)
 
     def set_command(self, command: DriveCommand) -> None:
         """Called by the control loop. Ignored (kept neutral) while latched."""
@@ -63,12 +82,15 @@ class CommandSender:
         with self._lock:
             self._latched = True
             self._command = DriveCommand.neutral()
+            self._out_speed = 0.0
 
     def release(self) -> None:
         """Operator re-arm (G key). The next command still comes from the loop."""
         with self._lock:
             self._command = DriveCommand.neutral()
             self._latched = False
+            self._out_speed = 0.0
+            self._ramp_t = time.monotonic()
 
     def stop_burst(self) -> None:
         """Send stop-and-center several times in a row (SRS FR-30, NFR-6).

@@ -40,6 +40,11 @@ safety:
   frame_timeout_s: 1.0           # no new frame this long -> stop (SRS FR-4, FR-13)
   stop_burst_count: 10           # SRS FR-30: send stop-and-center several times
   stop_burst_interval_s: 0.02    # 10 x 20 ms = 0.2 s, inside SRS NFR-6 (0.5 s)
+  # No. 6401: 3.7 V 100 mAh LiPo + 0610 coreless motor. A full-throttle step
+  # draws a current spike that sags the tiny cell and can reset the WiFi/camera
+  # board, so throttle rises at most this many % per second (0 -> 35 % in
+  # ~0.18 s). Throttle drops and stops are never ramped.
+  throttle_ramp_pct_per_s: 200.0
 
 race:
   duration_s: 60.0               # SRS FR-26/27
@@ -54,18 +59,26 @@ logging:
   record_dir: runs               # CSV logs and recordings go here
 
 # --- Camera on the car (used by the simulator and by the pilot's look-ahead) ---
-# ASSUMED values: measure them from the course FPV video (SOW WP-1.2).
+# Car: WLtoys / Tech FPV Car No. 6401, 1:64 scale, 6.8 x 3.2 x 3.9 cm (L x W x H).
+# ASSUMED values, kept at the ones the line detector was tuned with. The real
+# lens is only about 3.5 cm up, but height 0.035 makes the simulated car lose
+# the line in the S-bend and leave the lane (tested: every pitch from 10 to
+# 25 deg fails). Measure height, pitch and FOV from the car's FPV video
+# (SOW WP-1.2), then retune the pilot before changing these.
 camera:
-  height_m: 0.09                 # lens height above the floor
-  pitch_deg: 18.0                # tilted down from horizontal
-  hfov_deg: 100.0                # horizontal field of view
+  height_m: 0.09                 # lens height above the floor (ASSUMED, see above)
+  pitch_deg: 18.0                # tilted down from horizontal (ASSUMED)
+  hfov_deg: 100.0                # horizontal field of view (ASSUMED)
 
-# --- Car motion limits (simulator, SRS SIM-6). ASSUMED until measured. ---
+# --- Car motion limits (simulator + pilot look-ahead, SRS SIM-6) ---
+# No. 6401 specs: top speed 3 km/h (gears 1.7 / 2.5 / 3 km/h), 0610 coreless
+# motor, 3.7 V 100 mAh LiPo, about 15 min per charge. Speed drops as the
+# battery runs down, so tune speeds on a full charge.
 car:
-  wheelbase_m: 0.10
-  max_steer_deg: 28.0            # wheel angle at steering 0 or 100
-  max_speed_mps: 1.6             # speed at 100 %
-  accel_mps2: 3.0
+  wheelbase_m: 0.045             # ASSUMED from the 6.8 cm body; measure axle to axle
+  max_steer_deg: 28.0            # ASSUMED wheel angle at steering 0 or 100
+  max_speed_mps: 0.83            # 3 km/h, the fastest gear. Which gear the UDP throttle maps to is unverified
+  accel_mps2: 2.0                # tiny coreless motor: gentler than a hobby car
   steer_rate_dps: 400.0          # how fast the steering servo turns
 
 # --- Lane-following pilot (SRS 4.2 to 4.5, 4.9) ---

@@ -16,7 +16,7 @@ import numpy as np
 import numpy.typing as npt
 
 from rc_autodrive.config import CameraConfig, SimConfig
-from rc_autodrive.sim.track import TEXTURE_M_PER_PX, Track
+from rc_autodrive.sim.track import Track
 
 MAX_VIEW_M = 6.0  # floor farther than this fades into the wall color
 
@@ -65,7 +65,7 @@ class FpvCamera:
         sim = self._sim
         c, s = math.cos(yaw), math.sin(yaw)
         ox, oy = track.origin
-        k = 1.0 / TEXTURE_M_PER_PX
+        k = 1.0 / track.m_per_px
         ck, sk = np.float32(c * k), np.float32(s * k)
         map_x = np.float32((float(x) - ox) * k) + ck * self._fwd - sk * self._left
         map_y = np.float32((oy - float(y)) * k) - sk * self._fwd - ck * self._left

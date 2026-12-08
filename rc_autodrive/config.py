@@ -68,6 +68,7 @@ class SafetyConfig:
     frame_timeout_s: float = 1.0
     stop_burst_count: int = 10
     stop_burst_interval_s: float = 0.02
+    throttle_ramp_pct_per_s: float = 200.0  # max throttle rise; drops are instant
 
 
 @dataclass(frozen=True)
@@ -112,10 +113,16 @@ class CarConfig:
 class PilotConfig:
     """Lane-following tuning (SRS 4.2 to 4.5, 4.9)."""
 
+    line_color: str = "bright"   # "bright": white lines on a dark floor; "dark": black lines on white paper
     line_threshold: int = 160
     near_roi: tuple[float, float] = (0.62, 1.0)
     lookahead_min_row: float = 0.30
     max_jump_px: int = 18
+    max_line_px: int = 0           # widest dark/bright run that can be a line; 0 = frame width / 4
+    require_dashes: bool = False   # only accept a broken (dashed) line, never a solid edge line
+    max_dash_m: float = 0.06       # with require_dashes: a blob longer than this on the floor is a solid line
+    max_dash_px: float = 40.0      # with require_dashes: a blob spanning more pixels than this is a solid line
+    paper_min_gray: int = 140      # with require_dashes: a line needs paper this bright on both sides
     min_points: int = 8
     kp: float = 55.0
     kd: float = 8.0
@@ -127,6 +134,14 @@ class PilotConfig:
     lost_stop_s: float = 1.0
     latency_s: float = 0.15
     lookahead_margin_m: float = 0.20
+    # "image": PD on the image error and slope (tuned for a camera tilted 18 deg down).
+    # "pursuit": line points projected to the floor, pure-pursuit steering from the
+    # car's wheelbase; works for any camera height and tilt, e.g. the level 6401 lens.
+    steering_law: str = "image"
+    pursuit_max_fit_m: float = 0.45  # ignore line points farther ahead than this
+    curv_straight: float = 1.0       # 1/m: path curvature below this = straight
+    curv_sharp: float = 4.0          # 1/m: above this = sharp turn (turn speed)
+    pursuit_smoothing: float = 0.0   # 0..0.9: share of the previous steering kept each frame
 
 
 @dataclass(frozen=True)
@@ -153,6 +168,9 @@ class SimConfig:
     jpeg_quality: int = 70
     shake_deg: float = 0.4
     floor_texture_noise: float = 6.0
+    mat_bgr: tuple[int, int, int] | None = None  # paper the track is printed on; None = no mat
+    mat_margin_m: float = 0.03       # paper sheet edge beyond the outermost line
+    texture_m_per_px: float = 0.004  # floor texture resolution
 
 
 @dataclass(frozen=True)
@@ -182,7 +200,7 @@ def _section(cls: type, raw: Any, name: str) -> Any:
         raise ConfigError(f"unknown key(s) in '{name}': {sorted(unknown)}")
     values = dict(raw)
     for key in ("checksum_inputs", "processing_size", "near_roi", "floor_bgr",
-                "line_bgr", "boundary_bgr", "wall_bgr"):
+                "line_bgr", "boundary_bgr", "wall_bgr", "mat_bgr"):
         if key in values:
             values[key] = tuple(values[key])
     return cls(**values)
@@ -210,11 +228,21 @@ def validate(cfg: AppConfig) -> None:
         raise ConfigError("stop burst must finish within 0.5 s (SRS NFR-6)")
     if s.loop_stall_timeout_s <= 0 or s.frame_timeout_s <= 0:
         raise ConfigError("safety timeouts must be positive")
+    if cfg.pilot.steering_law not in ("image", "pursuit"):
+        raise ConfigError("pilot.steering_law must be 'image' or 'pursuit'")
+    if not 0.0 <= cfg.pilot.pursuit_smoothing <= 0.9:
+        raise ConfigError("pilot.pursuit_smoothing must be 0..0.9")
+    if cfg.pilot.line_color not in ("bright", "dark"):
+        raise ConfigError("pilot.line_color must be 'bright' or 'dark'")
+    if not 0.0005 <= cfg.sim.texture_m_per_px <= 0.01:
+        raise ConfigError("sim.texture_m_per_px must be 0.0005..0.01")
+    if s.throttle_ramp_pct_per_s <= 0:
+        raise ConfigError("safety.throttle_ramp_pct_per_s must be positive")
     for name in ("straight_speed", "turn_speed"):
         if not 0 <= getattr(r, name) <= 100:
             raise ConfigError(f"race.{name} must be 0..100 %")
-    if not 0.0 < cfg.camera.pitch_deg < 89.0 or cfg.camera.height_m <= 0:
-        raise ConfigError("camera: need 0 < pitch_deg < 89 and height_m > 0")
+    if not -30.0 <= cfg.camera.pitch_deg < 89.0 or cfg.camera.height_m <= 0:  # the 6401 lens looks level
+        raise ConfigError("camera: need -30 <= pitch_deg < 89 and height_m > 0")
     if not 0.0 <= cfg.pilot.near_roi[0] < cfg.pilot.near_roi[1] <= 1.0:
         raise ConfigError("pilot.near_roi must be (top, bottom) fractions, top < bottom")
     if cfg.sim.supersample < 1:
