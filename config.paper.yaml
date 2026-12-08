@@ -1,5 +1,7 @@
-# Profile for the REAL track: black lines printed on white paper, seen by the
-# No. 6401's low camera (from the course videos). Run with
+# Profile for the REAL course tracks, seen by the No. 6401's low camera:
+#  - the white paper track: black tape lines (videos 4-8), and
+#  - the printed road mat: white lines on dark asphalt (video 12).
+# pilot.line_color: auto picks the kind every frame. Run with
 #   python -m rc_autodrive --config config.paper.yaml
 #   python -m rc_autodrive.sim.benchmark --config config.paper.yaml --track paper_loop
 # config.yaml stays the dark-road simulator profile.
@@ -86,8 +88,11 @@ car:
 
 # --- Lane-following pilot (SRS 4.2 to 4.5, 4.9) ---
 pilot:
-  line_color: dark               # black lines on white paper
-  line_threshold: 100            # gray level 0-255; darker = line (paper is about 170-220)
+  line_color: auto               # per frame: white paper -> black lines, dark asphalt -> white lines
+  line_threshold: 100            # paper track: gray below this = line (paper is about 170-220)
+  bright_line_threshold: 130     # asphalt track: gray above this = line (asphalt is about 40-80)
+  max_line_saturation: 60        # asphalt track: a line is white, not yellow / green / red paint
+  road_max_saturation: 140       # asphalt track: the road beside a dash is not red curb or grass
   near_roi: [0.62, 1.0]          # near ROI rows as fractions of frame height (FR-5)
   lookahead_min_row: 0.55        # just below the horizon (mid-frame): never look at the room
   max_jump_px: 18                # line tracking: max sideways step between rows
@@ -95,6 +100,7 @@ pilot:
   require_dashes: true           # the center line is dashed, the edges are solid: never follow an edge
   max_dash_m: 0.07               # course videos: dash blobs 0.3-2.8 cm (two blurred together up to 6), edge lines 8-45 cm
   max_dash_px: 40               # far away (coarse floor scale) a blob over 40 px across is an edge line
+  min_dash_px: 8                 # a dashed line must cross 2+ blobs of 8+ px near the car (specks don't count)
   paper_min_gray: 105            # measured: 95% of real dash points have paper >= 100 beside them
   min_points: 8                  # fewer line pixels than this = line not found
   kp: 55.0                       # steering per unit of normalised error (FR-14)

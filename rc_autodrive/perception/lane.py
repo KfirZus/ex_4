@@ -79,8 +79,11 @@ class CenterLineDetector:
         self._cfg = cfg
         self._cam = cam
         self._gray: npt.NDArray[np.uint8] | None = None
+        self._sat: npt.NDArray[np.uint8] | None = None
+        self.bright_lines = cfg.line_color == "bright"   # set per frame when line_color is "auto"
         self._labels: npt.NDArray[np.int32] | None = None
         self._long: npt.NDArray[np.bool_] = np.zeros(1, bool)
+        self._size: npt.NDArray[np.intp] = np.zeros(1, np.intp)
         self._last_x: float | None = None
 
     def reset(self) -> None:
@@ -91,8 +94,10 @@ class CenterLineDetector:
         """Follow one line upward from ``start_x``.
 
         Returns its points and how many dash gaps it has near the car. With
-        ``require_dashes`` the path ends where it reaches a long blob (a solid
-        edge line), so an edge line is never followed, near or far.
+        ``require_dashes`` the gap count is the number of separate dashes
+        (blobs of at least ``min_dash_px``) near the car minus one, and the
+        path ends where it reaches a long blob (a solid edge line), so an edge
+        line is never followed, near or far.
         """
         cfg = self._cfg
         max_run = cfg.max_line_px if cfg.max_line_px > 0 else w // 4
@@ -130,16 +135,38 @@ class CenterLineDetector:
             points.append((best, float(y)))
             expected = best
             missed = 0
+        if cfg.require_dashes and self._labels is not None:
+            # A dashed line passes through several separate dashes near the car.
+            # Count real blobs, not specks: an edge-line piece or a checkered
+            # start line is one blob, however many row gaps the tracking saw.
+            blobs = set()
+            for x, y in points:
+                if y >= roi_top:
+                    k = int(self._labels[int(y), min(max(int(round(x)), 0), w - 1)])
+                    if k and self._size[k] >= cfg.min_dash_px:
+                        blobs.add(k)
+            gaps = len(blobs) - 1
         return points, gaps
 
     def _on_paper(self, y: int, run: npt.NDArray[np.intp], w: int) -> bool:
-        """A line printed on the paper has paper on both sides: rejects floor and frame edges."""
+        """A line has its track surface on both sides: rejects floor, frame edges and paint.
+
+        Paper track: bright paper both sides. Asphalt track (seen inverted):
+        dark road both sides, and not colored, so a white curb block between
+        red ones, or white next to grass, is not taken for a dash.
+        """
         if not self._cfg.require_dashes or self._gray is None:
             return True
         left, right = int(run[0]) - 3, int(run[-1]) + 3
         if left < 0 or right >= w:
             return False
-        return bool(self._gray[y, left] >= self._cfg.paper_min_gray and self._gray[y, right] >= self._cfg.paper_min_gray)
+        g, lim = self._gray[y], self._cfg.paper_min_gray
+        if not (g[left] >= lim and g[right] >= lim):
+            return False
+        if self._sat is not None:
+            smax = self._cfg.road_max_saturation
+            return bool(self._sat[y, left] <= smax and self._sat[y, right] <= smax)
+        return True
 
     def _find_blobs(self, mask: npt.NDArray[np.bool_], h: int, w: int, roi_top: int,
                     top_limit: int) -> None:
@@ -156,6 +183,7 @@ class CenterLineDetector:
         count, labels = cv2.connectedComponents(area, connectivity=8)
         self._labels = labels
         self._long = np.zeros(count, bool)
+        self._size = np.bincount(labels.ravel(), minlength=count)
         for k in range(1, count):
             ys, xs = np.nonzero(labels == k)
             if len(xs) < 3:
@@ -207,15 +235,33 @@ class CenterLineDetector:
         cfg = self._cfg
         h, w = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-        self._gray = gray
-        if cfg.line_color == "dark":                         # black tape on white paper
-            mask = gray < cfg.line_threshold
-        else:                                                # white lines on a dark floor
-            mask = gray > cfg.line_threshold                 # FR-6
         roi_top, roi_bottom = int(cfg.near_roi[0] * h), int(cfg.near_roi[1] * h) - 1
+        if cfg.line_color == "auto":
+            # Which track is this? The floor right in front of the car decides:
+            # white paper -> dark lines; dark asphalt -> white lines.
+            self.bright_lines = float(np.median(gray[roi_top:])) < 128
+        else:
+            self.bright_lines = cfg.line_color == "bright"
+        self._sat = None
+        if not self.bright_lines:                            # black tape on white paper
+            mask = gray < cfg.line_threshold
+            blob_mask = mask
+            self._gray = gray
+        else:                                                # white lines on a dark floor
+            thr = cfg.bright_line_threshold if cfg.line_color == "auto" else cfg.line_threshold
+            mask = gray > thr                                # FR-6
+            blob_mask = mask.copy()   # lengths are measured before the color filter: where a
+                                      # white edge line touches yellow paint, the filter would
+                                      # cut it into dash-sized pieces
+            if image.ndim == 3 and (cfg.max_line_saturation < 255 or cfg.road_max_saturation < 255):
+                self._sat = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
+                mask &= self._sat <= cfg.max_line_saturation  # white, not yellow / green / red paint
+            # Seen inverted, the asphalt is the "paper" and the lines are dark,
+            # so the paper checks below work unchanged for both kinds of track.
+            self._gray = 255 - gray
         top_limit = int(cfg.lookahead_min_row * h)
         if cfg.require_dashes:
-            self._find_blobs(mask, h, w, roi_top, top_limit)
+            self._find_blobs(blob_mask, h, w, roi_top, top_limit)
         far_row = int(np.clip(ground_row(lookahead_m, self._cam, w, h), top_limit, roi_top))
 
         if self._last_x is not None:

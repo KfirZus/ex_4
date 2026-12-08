@@ -113,8 +113,13 @@ class CarConfig:
 class PilotConfig:
     """Lane-following tuning (SRS 4.2 to 4.5, 4.9)."""
 
-    line_color: str = "bright"   # "bright": white lines on a dark floor; "dark": black lines on white paper
+    # "bright": white lines on a dark floor; "dark": black lines on white paper;
+    # "auto": decided every frame from the floor in front of the car.
+    line_color: str = "bright"
     line_threshold: int = 160
+    bright_line_threshold: int = 140  # auto mode, dark track: gray above this = white line
+    max_line_saturation: int = 255    # white-line pixels need saturation <= this (255 = off)
+    road_max_saturation: int = 255    # with require_dashes: road beside a white line, saturation <= this
     near_roi: tuple[float, float] = (0.62, 1.0)
     lookahead_min_row: float = 0.30
     max_jump_px: int = 18
@@ -122,6 +127,7 @@ class PilotConfig:
     require_dashes: bool = False   # only accept a broken (dashed) line, never a solid edge line
     max_dash_m: float = 0.06       # with require_dashes: a blob longer than this on the floor is a solid line
     max_dash_px: float = 40.0      # with require_dashes: a blob spanning more pixels than this is a solid line
+    min_dash_px: int = 8           # with require_dashes: smaller blobs are specks, not dashes
     paper_min_gray: int = 140      # with require_dashes: a line needs paper this bright on both sides
     min_points: int = 8
     kp: float = 55.0
@@ -232,8 +238,8 @@ def validate(cfg: AppConfig) -> None:
         raise ConfigError("pilot.steering_law must be 'image' or 'pursuit'")
     if not 0.0 <= cfg.pilot.pursuit_smoothing <= 0.9:
         raise ConfigError("pilot.pursuit_smoothing must be 0..0.9")
-    if cfg.pilot.line_color not in ("bright", "dark"):
-        raise ConfigError("pilot.line_color must be 'bright' or 'dark'")
+    if cfg.pilot.line_color not in ("bright", "dark", "auto"):
+        raise ConfigError("pilot.line_color must be 'bright', 'dark' or 'auto'")
     if not 0.0005 <= cfg.sim.texture_m_per_px <= 0.01:
         raise ConfigError("sim.texture_m_per_px must be 0.0005..0.01")
     if s.throttle_ramp_pct_per_s <= 0:

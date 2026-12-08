@@ -16,7 +16,7 @@ PAPER = Path(__file__).resolve().parents[1] / "config.paper.yaml"
 
 def test_paper_profile_loads_and_renders_16_9() -> None:
     cfg = load_config(str(PAPER))
-    assert cfg.pilot.line_color == "dark" and cfg.pilot.steering_law == "pursuit"
+    assert cfg.pilot.line_color == "auto" and cfg.pilot.steering_law == "pursuit"
     img = SimWorld(cfg).render()
     assert img.shape == (180, 320, 3)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -85,4 +85,27 @@ def test_diagonal_edge_line_and_floor_are_not_the_center_line() -> None:
     img = np.full((180, 320, 3), 200, np.uint8)
     cv2.line(img, (20, 179), (300, 110), (20, 20, 20), 5)        # shallow solid edge line
     img[100:140, 280:] = (90, 90, 90)                               # wood floor beyond the paper
+    assert not CenterLineDetector(cfg.pilot, cfg.camera).detect(img, 0.12).found
+
+
+def test_auto_mode_finds_white_dashes_on_dark_asphalt() -> None:
+    """Course video 12: a printed road mat, white lines on dark asphalt, with
+    yellow paint and a solid white edge line. Auto mode must follow the dashes."""
+    cfg = load_config(str(PAPER))
+    img = np.full((180, 320, 3), (70, 55, 45), np.uint8)               # dark blue-gray asphalt (BGR)
+    for y in range(179, 95, -20):                                        # white dashed center line
+        cv2.line(img, (160 + (179 - y) // 6, y), (160 + (179 - y + 9) // 6, y - 9), (235, 235, 235), 4)
+    cv2.line(img, (20, 179), (120, 100), (235, 235, 235), 4)            # solid white edge line
+    cv2.rectangle(img, (250, 120), (319, 179), (40, 200, 230), -1)      # yellow paint (BGR)
+    det = CenterLineDetector(cfg.pilot, cfg.camera)
+    geo = det.detect(img, 0.12)
+    assert det.bright_lines                                              # it saw a dark track
+    assert geo.found and geo.near is not None and 150 < geo.near[0] < 190
+
+
+def test_auto_mode_rejects_edge_line_and_paint_without_dashes() -> None:
+    cfg = load_config(str(PAPER))
+    img = np.full((180, 320, 3), (70, 55, 45), np.uint8)
+    cv2.line(img, (20, 179), (300, 110), (235, 235, 235), 5)            # only a solid edge line
+    cv2.rectangle(img, (130, 140), (190, 179), (40, 200, 230), -1)      # and yellow paint
     assert not CenterLineDetector(cfg.pilot, cfg.camera).detect(img, 0.12).found

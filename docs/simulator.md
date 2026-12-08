@@ -146,6 +146,36 @@ away from the car (bottom to top of the image), which is where it is while
 the car follows it. Sideways means the car is already lost, and then the
 pilot holds the last steering for up to 1 s and stops (FR-10, FR-13).
 
+### The road-mat track (video 12): white lines on dark asphalt
+
+`pilot.line_color: auto` decides every frame from the floor in front of the
+car: bright (paper) -> dark lines, dark (asphalt) -> white lines. On asphalt
+the image is handled as if inverted, so the paper checks work unchanged,
+plus color checks, because this mat also has yellow and green paint,
+red-white curbs and a checkered start line:
+
+- a line pixel must be white (`max_line_saturation: 60`), not paint;
+- the road beside a dash must not be a red curb or grass
+  (`road_max_saturation: 140`);
+- blob lengths are measured before the color filter, otherwise a white edge
+  line touching yellow paint breaks into dash-sized pieces;
+- a dashed line must pass through 2 or more separate dashes near the car
+  (`min_dash_px: 8`, so specks do not count): an edge-line piece or the
+  checkered line is one blob.
+
+Checked by eye on 24 random frames of video 12:
+
+| | `line_color: dark` | inverted only | now |
+| --- | --- | --- | --- |
+| line found (whole video) | 2 % | 62-80 % | 77 % |
+| follows the dashed line | - | 15 | 14 |
+| follows a wrong line (edge, paint, checkered) | - | **5** | **0** (1 blurred frame unclear) |
+| no line, correctly | - | 1 | 4 |
+| no line although dashes visible (car sideways) | - | 3 | 5 |
+
+The paper videos keep 0 wrong lines (17 of the same 24 frames correct, one
+blurred frame fewer than before) and the simulator results are unchanged.
+
 ### Still to measure on the car
 
 1. The delay: film a phone stopwatch through the car camera next to the
