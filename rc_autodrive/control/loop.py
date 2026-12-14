@@ -135,6 +135,7 @@ class ControlLoop:
                     frame=frame.index, wheel=sent.steering, speed=sent.speed,
                     mode=race.mode.value, frame_age_ms=age_s * 1000.0,
                     proc_ms=proc_ms, line_found=out.line_found,
+                    power=out.debug.get("power"),
                 )
             with self._lock:
                 self._status = LoopStatus(frame, sent, out, age_s * 1000.0, proc_ms,

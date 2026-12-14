@@ -61,6 +61,23 @@ class RunSummary:
     log_path: str
 
 
+# Battery meter. The car reports nothing, but the pilot measures how fast it
+# really turns against the car model (TurnGain): that ratio follows the
+# battery - ~1 on the tired battery the model was made on, 3-4 just charged
+# (real runs 2026-12-12/13). It is a measurement of the car's power, not volts.
+# Where 0 % and 100 % sit: pilot.battery_power_empty / _full (calibrate them:
+# note the value just after a full charge and when the car gets sluggish).
+
+
+def battery_text(power: float | None, empty: float = 0.6, full: float = 3.0) -> str:
+    if power is None:
+        return "battery: ? (measured after a few turns)"
+    level = min(1.0, max(0.0, (power - empty) / max(1e-6, full - empty)))
+    bar = "#" * round(level * 10) + "-" * (10 - round(level * 10))
+    note = "  LOW - charge soon" if level < 0.15 else ""
+    return f"battery ~{level * 100:3.0f}% [{bar}] power x{power:.1f}{note}"
+
+
 class App:
     def __init__(self, cfg: AppConfig, pilot: Pilot | None = None) -> None:
         self.cfg = cfg
@@ -69,6 +86,8 @@ class App:
         self.sender = CommandSender(self.drive, cfg.timing.heartbeat_hz, cfg.safety)
         self.watchdog = Watchdog(cfg.safety, self.sender, self.camera.buffer, self._on_trip)
         self.recorder = CsvRecorder(cfg.logging.record_dir)
+        if cfg.logging.record_camera and hasattr(self.camera, "set_recording"):
+            self.camera.set_recording(self.recorder.run_dir / "camera.mp4")
         pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
@@ -208,15 +227,22 @@ class App:
         geo = status.pilot.geometry if status.pilot else None
         slope = status.pilot.debug.get("slope", 0.0) if status.pilot else 0.0
         free = race.mode is Mode.MANUAL and not self.race.race_running
-        timer = "free drive, no timer" if free else f"{race.time_left_s:4.1f}s left"
+        no_limit = free or race.time_left_s == float("inf")
+        timer = "free drive, no timer" if no_limit else f"{race.time_left_s:4.1f}s left"
         lines = [
             f"{race.mode.value}  {timer}  straight {race.straight_speed}% turn {race.turn_speed}%",
             f"slope {slope:+.2f}  age {status.frame_age_ms:3.0f}ms  proc {status.proc_ms:4.1f}ms"
             + ("" if status.pilot and status.pilot.line_found else "  NO LINE"),
         ]
-        status_lines = getattr(self.camera, "status_lines", None)
-        if callable(status_lines):
-            lines += status_lines()
+        power = status.pilot.debug.get("power") if status.pilot else None
+        if power is not None:
+            self._power = power
+        lines.append(battery_text(getattr(self, "_power", None),
+                                  self.cfg.pilot.battery_power_empty, self.cfg.pilot.battery_power_full))
+        for source in (self.camera, self.drive):
+            status_lines = getattr(source, "status_lines", None)
+            if callable(status_lines):
+                lines += status_lines()
         if self.watchdog.tripped:
             lines.append(f"STOPPED: {self.watchdog.tripped.value}")
         img = draw_overlay(status.frame.image, geo, status.command, lines)

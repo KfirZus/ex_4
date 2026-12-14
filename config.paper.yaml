@@ -29,9 +29,9 @@ protocol:
   throttle_offset: 10
   checksum_offset: 14
   checksum_inputs: [9, 10, 11]   # checksum = XOR of these bytes
-  steering_full_left: 0x40       # steering value 0
+  steering_full_left: 0x00       # steering value 0. MEASURED (calibrate drive, 2026-12-09): turns
   steering_center: 0x80          # steering value 50
-  steering_full_right: 0xC0      # steering value 100
+  steering_full_right: 0xFF      # steering value 100. ~20 % tighter than the template's 0x40/0xC0
   invert_steering: false         # SRS FR-42: flip if the car turns the wrong way
   throttle_stop: 0x80
   throttle_max: 0xC0             # ASSUMPTION: byte for speed 100 %. Verify on the car.
@@ -54,16 +54,21 @@ safety:
   throttle_ramp_pct_per_s: 200.0
 
 race:
-  duration_s: 60.0               # SRS FR-26/27
-  straight_speed: 60             # % of throttle range; changed live with keys 1/2
-  turn_speed: 35                 # %; keys 3/4; never above straight_speed (FR-23)
-  speed_step: 5                  # % per key press
+  duration_s: 0                  # SRS FR-26/27: 60 for a race; 0 = no time limit (test drives, 2026-12-13)
+  straight_speed: 35             # % of throttle range; keys 1/2. Real car 2026-12-10: at 60 % it turned
+                                 # 50-120 deg/s (35 %: ~20) and overshot every correction; the throttle is far
+                                 # from linear and the speed model only knows 35 %. Raise it step by step
+  turn_speed: 30                 # %; keys 3/4; never above straight_speed (FR-23). 25 crawled on the pink mat
+                                 # (2026-12-13, run 031514: 4 s at full lock to get half-way round a hairpin)
+                                 # NOTE: speeds.json (keys 1-4, last saved) overrides these two at start
+  speed_step: 1                  # % per key press (was 5: too coarse to tune, 2026-12-13)
   speeds_file: speeds.json       # SRS FR-24: last tuned speeds are saved here
 
 logging:
   level: INFO
   json: false                    # true -> one JSON object per log line
   record_dir: runs               # CSV logs and recordings go here
+  record_camera: true            # real car: raw video to runs/<time>/camera.mp4, for replay
 
 # --- Camera on the car (used by the simulator and by the pilot's look-ahead) ---
 # Camera of the No. 6401, measured from its FPV video on the paper track:
@@ -81,14 +86,34 @@ camera:
 # battery runs down, so tune speeds on a full charge.
 car:
   wheelbase_m: 0.045             # ASSUMED from the 6.8 cm body; measure axle to axle
-  max_steer_deg: 28.0            # ASSUMED wheel angle at steering 0 or 100
-  max_speed_mps: 0.83            # 3 km/h, the fastest gear. Which gear the UDP throttle maps to is unverified
+  # MEASURED on the real car (run of 2026-12-09, `python -m rc_autodrive.calibrate analyze`):
+  # at steering bytes 0x40/0xC0 it turns at most ~17 deg/s on a ~0.18 m radius, and at 35 %
+  # throttle it drives ~0.05 m/s -- far below the old guesses (28 deg, 0.83 m/s). With the old
+  # guesses the pilot thought its left turn was already done, took it back, and drove off the curve.
+  # Re-measure after changing the steering bytes or the battery: `calibrate drive` + `analyze`.
+  max_steer_deg: 35.0            # effective wheel angle at bytes 0x00/0xFF. MEASURED 2026-12-12 as path
+                                 # curvature at full lock = turn rate / floor speed (speed-free, so the
+                                 # battery does not matter): 18-22 /m to both sides on two runs (radius
+                                 # ~5 cm, ~42 deg); `calibrate analyze` prints it. The old 22 deg (9 /m)
+                                 # came from turn rates and guessed speeds: in the tight right turn of
+                                 # 2026-12-12 the car turned ~2x what the pilot expected and cut 4-5 cm
+                                 # inside. 35 sits below the measurement on purpose: an under-estimate
+                                 # makes the pilot over-steer and cut inside, an over-estimate makes it
+                                 # take back its own turn (sim, tracks/tight_r09_*: 22 -> 3.7 cm inside,
+                                 # 35 -> 1.5 cm; 35 on a car that is really 22 still stays in the lane)
+  max_speed_mps: 0.15            # at 100 % (measured 0.05 m/s at 35 %; assumes speed ~ throttle byte)
   accel_mps2: 2.0                # tiny coreless motor: gentler than a hobby car
   steer_rate_dps: 400.0          # how fast the steering servo turns
 
 # --- Lane-following pilot (SRS 4.2 to 4.5, 4.9) ---
 pilot:
-  line_color: auto               # per frame: white paper -> black lines, dark asphalt -> white lines
+  line_color: auto               # white paper -> black lines, dark asphalt -> white lines (voted over frames)
+  colored_floor_sat: 85          # colored mat (median floor saturation >= 85; the pink mat 2026-12-13 ~100,
+  low_sat_ratio: 0.35            # white paper under warm light ~50-60): a pixel below 0.35 x the saturation
+                                 # around it is line too. Glossy black tape on the pink mat looked as bright
+                                 # as the mat (a dark outline, a light middle); in saturation 17-35 against
+                                 # 80-100. 0.6 also took the halo around each dash and joined dash and gap
+                                 # into one 'solid' column: the next run lost the line on a straight. 0 = off
   line_threshold: 100            # paper track: gray below this = line (paper is about 170-220)
   bright_line_threshold: 130     # asphalt track: gray above this = line (asphalt is about 40-80)
   max_line_saturation: 60        # asphalt track: a line is white, not yellow / green / red paint
@@ -102,6 +127,8 @@ pilot:
   max_dash_px: 40               # far away (coarse floor scale) a blob over 40 px across is an edge line
   min_dash_px: 8                 # a dashed line must cross 2+ blobs of 8+ px near the car (specks don't count)
   paper_min_gray: 105            # measured: 95% of real dash points have paper >= 100 beside them
+  dark_line_ratio: 0.6           # the 6401 camera shows paper at ~120 (course videos ~200): the line
+  paper_ratio: 0.8               # threshold and paper check follow the floor brightness when it is dark
   min_points: 8                  # fewer line pixels than this = line not found
   kp: 55.0                       # steering per unit of normalised error (FR-14)
   kd: 8.0                        # damping on the error change
@@ -111,17 +138,59 @@ pilot:
   straight_hold_frames: 4        # frames below threshold before speeding up (FR-19)
   lost_hold_frames: 5            # keep last steering this many frames (FR-10)
   lost_stop_s: 1.0               # line lost this long -> stop (FR-13)
-  latency_s: 0.20               # end-to-end delay, MEASURE IT (FR-46). pursuit replays the commands
-                                 # of the last latency_s; in sim it holds for real delays 0.12-0.24 s
-  lookahead_margin_m: 0.10       # added to speed x latency (FR-47); about 2 lane half-widths
+  boost_pct: 5                   # clear straight: up to 8 % above straight_speed (2026-12-13: it held
+                                 # straight_speed on long straights). Clear = the line runs straight >= boost_reach_m
+  boost_reach_m: 0.14            # ahead (the camera sees 12-19 cm of it there, 8-10 cm in bends), car on the line
+  boost_ramp_s: 0.8              # built up over 0.8 s; dropped at once when a bend comes into view
+  boost_max_offset_m: 0.015
+  boost_settle_s: 1.0            # boost only after the line has run straight this long since the last bend
+  boost_brake_s: 0.5             # boost cut by a bend: this long at turn_speed minus the boost, to shed the
+                                 # extra speed before the corner (2026-12-13 run, frame 1150: boost 6.6 % was
+                                 # cut 0.5 s before the 90-degree corner; the car coasted in at 40 and ran off)
+  battery_power_empty: 0.6       # battery meter: measured car power shown as 0 %... (note the value when the
+  battery_power_full: 3.0        # car gets sluggish / right after a charge, and put them here)
+  lost_turn_min: 30              # lost while steering >= 30 from straight (wheel <=20 or >=80) = lost in a turn:
+  lost_turn_stop_s: 2.5          # keep turning at full lock up to 2.5 s for the line to come back. 2026-12-13:
+                                 # 12 of 14 losses came at full lock; it stopped after 1 s, and sometimes found
+                                 # the line again 0.2 s after stopping
+  stall_gap_s: 0.3               # camera stalled (frames > 0.3 s apart; normal runs: never over 0.3 s) ->
+  stall_settle_s: 1.0            # no throttle until frames have come steadily for 1 s. 2026-12-13: a 5 s stall
+                                 # just before the start, then a picture 0.5 s late; the car drove off the mat
+  latency_s: 0.33               # end-to-end delay (FR-46), MEASURED on the car: command -> visible turn
+                                 # 333 ms. pursuit replays the commands of the last latency_s
+  lookahead_margin_m: 0.08       # added to speed x latency (FR-47). The 6401 resolves the dashes only ~12 cm
+                                 # ahead (run 2026-12-13), so a longer look-ahead aims past the seen line. 0.085
+                                 # jittered on 2026-12-10, but then the steering model was 2x too weak; with
+                                 # max_steer_deg 35 the 2026-12-13 replay and the sim are steady at 0.08
   steering_law: pursuit          # floor-projected pure pursuit: needed for the level, low lens
+  bend_outer_m: 0.015            # sharp bend -> drive 1.5 cm to its OUTSIDE of the line (2026-12-13: the car
+                                 # took the pink-mat hairpin on its inside and could not turn tightly enough).
+                                 # Sim: inside cut 1.2 -> 0.2 cm; 2 cm lost the line in a 6 cm-radius hairpin
+  bend_outer_from: 5.0           # 1/m: starts at a 20 cm radius...
+  bend_outer_full: 10.0          # ...full shift at 10 cm and tighter
+  pursuit_sharp_frac: 0.0        # early turn-in, off. On 2026-12-13 it flicked the wheel 50 <-> 85 at the entry
+                                 # of the right bend and cut onto the inner edge; with the steering model right
+                                 # and the shorter look-ahead, pursuit turns in by itself (sim tracks/tight_*).
+                                 # 0.7 = turn in where the line bends at 0.7 x full lock
+  turn_gain_ok: 1.8              # battery governor: the camera measures how fast the car really turns; when
+                                 # it is > 1.8 x what the car model expects, throttle x 1.8/gain. Charged battery
+                                 # 2026-12-12: gain 2.3-3.2 (4-6 with the old 22 deg model), swung lock to lock
+                                 # and lost the line in 2 s; good runs measure ~0.8-0.9, 2026-12-13 ~1.4. Was 1.5:
+                                 # slowed to 22 % in the first bend, safe but slow for a race. Change it together
+                                 # with max_steer_deg: the gain is relative to the model. 0 = off
+  turn_gain_min_scale: 0.35      # never below 35 % of the commanded speed
+  turn_gain_min_speed: 20        # ...nor below 20 % throttle: with turn_speed 25 the cut alone could reach 9 %
+  pursuit_smoothing: 0.3          # keep 30 % of the last steering: halves the frame-to-frame jumps
+  lane_offset_m: 0.0             # 0 = drive on the dashed center line (SRS 2.2). ~0.024 = middle of the
+                                 # right lane; tighter right turns, so only if the car makes them
   pursuit_max_fit_m: 0.45        # line points farther than this are too small to trust
   curv_straight: 1.5             # 1/m: gentler than a 0.67 m radius = straight speed
   curv_sharp: 5.0                # 1/m: tighter than a 0.2 m radius = turn speed
 
 # --- 3D simulator (SRS section 8) ---
 sim:
-  track: paper_loop              # paper_loop | paper_s | paper_hairpin
+  track: white_1                 # the real board #1, exact from its photo (tracks/white_1, drives the sim car
+                                 # with vehicle/real_car.yaml); older: paper_loop | paper_s | paper_hairpin
   lane_half_width_m: 0.048       # center line to outer boundary (1.6 x lens height)
   line_width_m: 0.005
   boundary_width_m: 0.005
@@ -134,8 +203,10 @@ sim:
   fps: 25.0                      # camera frame rate
   physics_hz: 200.0
   supersample: 2                 # render bigger then shrink: smoother far lines
-  video_delay_s: 0.08            # WiFi video delay (SIM-8)
-  command_delay_s: 0.04          # WiFi command delay (SIM-8)
+  video_delay_s: 0.25            # WiFi video delay (SIM-8); with command_delay = the 0.33 s measured on the car
+  command_delay_s: 0.08          # WiFi command delay + steering response (SIM-8)
+  real_speed_factor: 1.0         # sim car / the pilot's model: < 1 = the car is slower than calibrated
+  real_steer_factor: 1.0         # same for the steering lock (stress tests of a wrong calibration)
   blur_px: 0.8                   # image effects like the real stream (SIM-9)
   noise_std: 4.0
   jpeg_quality: 70               # 0 = off

@@ -19,6 +19,7 @@ from rc_autodrive.config import CameraConfig, SimConfig
 from rc_autodrive.sim.track import Track
 
 MAX_VIEW_M = 6.0  # floor farther than this fades into the wall color
+ROOM_COLS = 2048  # panorama of the room's walls, all the way round
 
 
 class FpvCamera:
@@ -58,6 +59,26 @@ class FpvCamera:
         self._wall_term = (np.array(sim.wall_bgr, np.float32) * shade) * self._fade
         self._floor_keep = 1.0 - self._fade
         self._rng = np.random.default_rng(seed)
+        # The room: walls with furniture-sized patches, fixed to directions in the
+        # world, so they slide sideways as the car turns, as a real room does
+        # (the pilot measures its turn rate from that, see control.turn_gain).
+        self._room_col = (np.arctan2(r_left, r_fwd) * (ROOM_COLS / (2 * math.pi))).astype(np.float32)
+        self._room_row = (v - 0.5).astype(np.float32)
+        self._room = self._make_room(sim, h, seed) * shade
+
+    @staticmethod
+    def _make_room(sim: SimConfig, h: int, seed: int) -> npt.NDArray[np.float32]:
+        rng = np.random.default_rng(seed + 100)
+        room = np.empty((h, ROOM_COLS, 3), np.float32)
+        room[:] = np.array(sim.wall_bgr, np.float32)
+        for _ in range(60):                       # cupboards, doors, a bed: wide, not line-like
+            x0 = int(rng.integers(0, ROOM_COLS))
+            wd = int(rng.integers(40, 220))
+            top = int(rng.integers(int(h * 0.05), int(h * 0.42)))
+            tone = rng.uniform(0.55, 1.15)
+            cols = np.arange(x0, x0 + wd) % ROOM_COLS
+            room[top:int(h * 0.5), cols] *= tone
+        return np.asarray(cv2.GaussianBlur(room, (0, 0), 2.0), np.float32)
 
     def render(self, track: Track, x: float, y: float, yaw: float,
                light: float = 1.0) -> npt.NDArray[np.uint8]:
@@ -71,7 +92,9 @@ class FpvCamera:
         map_y = np.float32((oy - float(y)) * k) - sk * self._fwd - ck * self._left
         floor = cv2.remap(track.texture, map_x, map_y, cv2.INTER_LINEAR,
                           borderMode=cv2.BORDER_CONSTANT, borderValue=sim.floor_bgr)
-        img = floor.astype(np.float32) * self._floor_keep + self._wall_term
+        room_x = np.mod(self._room_col + np.float32(yaw * ROOM_COLS / (2 * math.pi)), ROOM_COLS)
+        walls = cv2.remap(self._room, room_x, self._room_row, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        img = floor.astype(np.float32) * self._floor_keep + walls * self._fade
         if light != 1.0:
             img *= light
         if img.shape[1] != self._out_size[0]:

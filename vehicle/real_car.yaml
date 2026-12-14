@@ -1,0 +1,46 @@
+# The real car: WLtoys 6401-C ("TECH FPV CAR NO.6401", 1:64, app version).
+# SOURCE OF TRUTH: every value below is copied as written from the product spec
+# (Wltoys_6401-C_specs.txt, from https://rcdrone.top/products/wltoys-6401-c-1-64-fpv-mini-rc-car).
+# Nothing is rounded, converted or assumed here. null = the spec does not give it.
+# The simulator reads this file for tracks that name it (tracks/white_1); what it
+# can and cannot use is listed under "gaps" at the end.
+# The pilot on the real car does NOT read this file: it keeps the values
+# measured on the car in config.paper.yaml (camera / car), see "gaps".
+model: WLtoys 6401-C
+scale: "1:64"
+body:
+  length_cm: 6.8
+  width_cm: 3.2
+  height_cm: 3.9
+  mass_g: 29.3                  # car only
+wheelbase_cm: null              # not in the spec
+camera:
+  resolution_px: [1280, 720]    # "720P HD", H.265 1280x720 (one picture caption says 1920x1080 - the spec itself flags this)
+  fps: 20
+  fov_deg: 120                  # the spec does not say horizontal or diagonal
+  height_cm: null               # not in the spec
+  tilt_down_deg: null           # not in the spec
+  forward_of_center_cm: null    # not in the spec
+steering:
+  max_angle_deg: null           # not in the spec ("proportional" in the app version)
+speed:
+  gears_kmh: [1.7, 2.5, 3]
+  max_kmh: 3
+motor: 0610 coreless
+battery: 3.7V 20C 100mAh LiPo
+run_time_min: 15
+
+# What the simulator does with each value (sim/vehicle.py):
+#   used      speed.max_kmh -> the sim car's top speed (max_kmh / 3.6 m/s, computed in code)
+#   used      body.length_cm, body.width_cm -> the car drawn in the overhead video
+#   gap       body.mass_g, body.height_cm: the sim car is kinematic (no mass, no height)
+#   gap       wheelbase_cm, steering.max_angle_deg: null in the spec -> the sim keeps
+#             config car.wheelbase_m / car.max_steer_deg (measured on the car / assumed)
+#   gap       camera.height_cm, tilt_down_deg, forward_of_center_cm: null -> the sim keeps
+#             config camera.height_m / pitch_deg; the sim camera sits at the car's center
+#   gap       camera.fov_deg: axis not given, so it is not applied; the sim keeps camera.hfov_deg
+#   gap       camera.resolution_px, fps: the sim renders at timing.processing_size (what the
+#             pilot gets) and sim.fps; the real stream recorded in runs/ is 848x478 at ~25 fps
+#   gap       gears_kmh, motor, battery, run_time_min: no model for them in the sim
+#   conflict  speed: 3 km/h = 0.83 m/s at full throttle, but the car measured 0.05-0.08 m/s
+#             at 35 % (config.paper.yaml car.max_speed_mps 0.15)

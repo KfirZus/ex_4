@@ -85,6 +85,7 @@ class LoggingConfig:
     level: str = "INFO"
     json: bool = False
     record_dir: str = "runs"
+    record_camera: bool = False      # real car: save the raw camera video to runs/<time>/camera.mp4
 
 
 @dataclass(frozen=True)
@@ -128,7 +129,14 @@ class PilotConfig:
     max_dash_m: float = 0.06       # with require_dashes: a blob longer than this on the floor is a solid line
     max_dash_px: float = 40.0      # with require_dashes: a blob spanning more pixels than this is a solid line
     min_dash_px: int = 8           # with require_dashes: smaller blobs are specks, not dashes
+    max_gap_m: float = 0.05        # floor distance allowed between two dashes of one line (0 = off)
+    auto_paper_gray: float = 95.0     # line_color auto: floor median at or above this = paper track
+    auto_dark_mat_gray: float = 70.0  # at or below this = dark mat with white lines; between: by contrast
+    colored_floor_sat: float = 0.0    # dark lines: on a floor at least this saturated (HSV S), a pixel whose
+    low_sat_ratio: float = 0.6        # saturation is < low_sat_ratio x the floor around it is line too (0 = off)
     paper_min_gray: int = 140      # with require_dashes: a line needs paper this bright on both sides
+    dark_line_ratio: float = 0.0   # dark lines: threshold = min(line_threshold, ratio x floor median); 0 = off
+    paper_ratio: float = 0.0       # with dark_line_ratio: paper beside a line >= min(paper_min_gray, ratio x median)
     min_points: int = 8
     kp: float = 55.0
     kd: float = 8.0
@@ -138,6 +146,18 @@ class PilotConfig:
     straight_hold_frames: int = 4
     lost_hold_frames: int = 5
     lost_stop_s: float = 1.0
+    battery_power_empty: float = 0.6  # battery meter: measured power (turn gain) shown as 0 %...
+    battery_power_full: float = 3.0   # ...and as 100 % (just charged, 2026-12-12: ~3-4)
+    boost_pct: float = 0.0           # clear straight ahead: up to this many % above straight_speed (0 = off)
+    boost_reach_m: float = 0.16      # ...clear = the line seen straight at least this far ahead
+    boost_ramp_s: float = 0.8        # ...reached over this long; gone at once when a bend comes into view
+    boost_max_offset_m: float = 0.015  # ...and only while the car is this close to the line
+    boost_settle_s: float = 0.0      # ...and only once the line has run straight this long since the last bend
+    boost_brake_s: float = 0.0       # boost cut by a bend: this long at turn_speed minus the boost (0 = off)
+    lost_turn_min: float = 0.0       # line lost while steering this far from straight (0-50) = lost in a turn (0 = off)...
+    lost_turn_stop_s: float = 1.0    # ...then keep turning, at full lock, this long before stopping
+    stall_gap_s: float = 0.0         # frames further apart than this = the camera stalled (0 = off)
+    stall_settle_s: float = 1.0      # ...then no throttle until frames have come steadily this long
     latency_s: float = 0.15
     lookahead_margin_m: float = 0.20
     # "image": PD on the image error and slope (tuned for a camera tilted 18 deg down).
@@ -148,6 +168,14 @@ class PilotConfig:
     curv_straight: float = 1.0       # 1/m: path curvature below this = straight
     curv_sharp: float = 4.0          # 1/m: above this = sharp turn (turn speed)
     pursuit_smoothing: float = 0.0   # 0..0.9: share of the previous steering kept each frame
+    lane_offset_m: float = 0.0       # pursuit: drive this far right of the center line (- = left). SRS 2.2: 0, on it
+    bend_outer_m: float = 0.0        # in a sharp bend drive this far to its OUTSIDE of the line (0 = off)
+    bend_outer_from: float = 5.0     # 1/m: the seen line bends this tightly -> start moving out...
+    bend_outer_full: float = 10.0    # ...and this tightly -> the whole bend_outer_m
+    pursuit_sharp_frac: float = 0.0  # turn in early when the line bends > this x the car's tightest turn (0 = off)
+    turn_gain_ok: float = 0.0        # slow down when the camera sees the car turn > this x the model's rate (0 = off)
+    turn_gain_min_scale: float = 0.35  # never cut the throttle below this fraction
+    turn_gain_min_speed: float = 0.0  # ...and never cuts the throttle below this % (0 = no floor)
 
 
 @dataclass(frozen=True)
@@ -169,6 +197,8 @@ class SimConfig:
     supersample: int = 2
     video_delay_s: float = 0.08
     command_delay_s: float = 0.04
+    real_speed_factor: float = 1.0  # sim car speed / the pilot's speed model: stress test a wrong calibration
+    real_steer_factor: float = 1.0  # sim car wheel angle / the pilot's model (same, for the steering lock)
     blur_px: float = 0.8
     noise_std: float = 4.0
     jpeg_quality: int = 70

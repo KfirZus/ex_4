@@ -176,12 +176,80 @@ Checked by eye on 24 random frames of video 12:
 The paper videos keep 0 wrong lines (17 of the same 24 frames correct, one
 blurred frame fewer than before) and the simulator results are unchanged.
 
+### The 6401's own camera (first real recording, runs/.../camera.mp4)
+
+1280x720 at 30 fps (16:9, so `processing_size: [320, 180]` keeps pixels
+square). Measured on straight frames: horizon at 52-53 % of the height
+(pitch about 0) and lane edge / lens height 1.64, the same as the course
+videos. But the image is darker: white paper comes out at gray ~120, not
+~200. The old auto rule (floor darker than 128 = asphalt) took the paper
+for asphalt and inverted it, so the dashes were rejected (48 % on the
+track part). Now:
+
+- auto mode decides by contrast: lines far darker than the floor = paper,
+  far brighter = asphalt;
+- `dark_line_ratio: 0.6` / `paper_ratio: 0.8`: line threshold and paper
+  check follow the floor brightness when the image is dark (no change for
+  bright videos, where 100 / 105 stay lower);
+- blob lengths use everything that is not paper, so a thin edge line does
+  not break into dash-sized pieces under the stricter threshold.
+
+Result on the track part of that recording (hand-pushed car): 82 % of
+frames with a line; of 24 frames checked by eye 18 follow the dashes, 1
+(blurred, hand in view) an edge line, 4 miss visible dashes. The course
+videos and the simulator give the same results as before.
+
+The stream also froze for 13 s once. The camera now reconnects after 1 s
+without frames, and opens/reads with 3 s / 1.5 s timeouts so a stalled
+WiFi stream cannot block for ~30 s.
+
+### Second real run: two hand-pushed laps, then auto (2026-12-09)
+
+Detection on the two clean hand-pushed laps: the line is found in 86 % of
+the frames, and where the car clearly turned, the pilot's steering pointed
+the same way in 82 % of them (correlation with the real turn +0.81).
+
+The auto run left the track at a left curve. Measured from its own video
+(`python -m rc_autodrive.calibrate analyze`):
+
+| | old guess | measured |
+|---|---|---|
+| delay, command -> visible turn | 0.20 s | 0.33 s |
+| speed at 35 % throttle | 0.29 m/s | ~0.05 m/s |
+| turning radius at bytes 0x40/0xC0 | 0.08 m (28 deg) | ~0.18 m (~14 deg) |
+| course curves (hand-pushed lap) | | ~0.07 m |
+
+The pilot replays its recent commands through the car model to predict
+where the car is. With the old model a full-left command "turned" the car
+about 10x more than it really did, so the next frame the pilot took the
+steering back; it alternated between full left and half and the car went
+straight off. The simulator reproduces this (`real_speed_factor`,
+`real_steer_factor` make the sim car differ from the pilot's model; test
+`test_wrong_car_model_drives_off_like_the_real_run`).
+
+`config.paper.yaml` now has the measured values (car 0.15 m/s at 100 %,
+14 deg, latency 0.33 s, sim delays 0.25 + 0.08 s). Simulator, 150-220 s per
+track, no lane exit on any of the three paper tracks:
+
+| case | max offset (lane half-width 4.8 cm) |
+|---|---|
+| model = car | 0.5-0.8 cm |
+| car 30 % slower / 40 % faster than the model | 0.9 / 0.7 cm |
+| car steers 30 % less / 40 % more than the model | 3.6 / 1.2 cm |
+| video delay 0.35 s instead of 0.25 s | 0.7 cm |
+| old model on the measured car (the real failure) | leaves the lane after ~30 s |
+
+Open question: the course curves (~0.07 m) are tighter than the car turned
+at 0x40/0xC0 (~0.18 m). Those bytes come from the template repo, where they
+are only a suggestion; the packet byte goes 0..255. `calibrate drive` tries
+0x00..0xFF; if the lock goes further, widen `steering_full_left/right`.
+
 ### Still to measure on the car
 
-1. The delay: film a phone stopwatch through the car camera next to the
-   real one; set `pilot.latency_s` to the difference plus about 0.05 s.
-2. Lens height (ruler), then `camera.height_m`; the sim lane width follows
-   (`lane_half_width_m` = 1.6 x height).
+1. Steering range and turning radius per byte: `calibrate drive`, then
+   `calibrate analyze` (replaces the rough values above).
+2. Lens height (ruler), then `camera.height_m`; every measured speed and
+   radius scales with it (their ratios do not).
 3. Lane width, dash and gap on the mat, to check the 1.6 ratio and set `sim:`.
 4. The real lens is a fisheye; the sim and the floor projection use a plain
    pinhole. Fine near the middle of the frame, less so at the edges.

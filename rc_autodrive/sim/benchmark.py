@@ -24,6 +24,7 @@ from rc_autodrive.config import AppConfig, load_config
 from rc_autodrive.control.lane_pilot import LanePilot
 from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame, Mode
+from rc_autodrive.sim.topview import TopView
 from rc_autodrive.sim.world import Score, SimWorld
 from rc_autodrive.telemetry.overlay import draw_overlay
 
@@ -53,7 +54,8 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
     steps_per_frame = max(1, round(phys / fps))
     in_flight: collections.deque[tuple[float, Frame]] = collections.deque()
 
-    writer_raw = writer_ovl = None
+    writer_raw = writer_ovl = writer_top = None
+    top = None
     csv_file = None
     csv_out = None
     if video_dir is not None:
@@ -62,6 +64,10 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
         fourcc = cv2.VideoWriter.fourcc(*"mp4v")
         writer_raw = cv2.VideoWriter(str(video_dir / "original.mp4"), fourcc, fps, (w, h))
         writer_ovl = cv2.VideoWriter(str(video_dir / "overlay.mp4"), fourcc, fps, (w * 2, h * 2))
+        veh = world.vehicle
+        top = TopView(world.track, car_length_m=veh.length_m if veh else None,
+                      car_width_m=veh.width_m if veh else None)
+        writer_top = cv2.VideoWriter(str(video_dir / "top.mp4"), fourcc, fps, top.size)   # overhead view
         csv_file = (video_dir / "log.csv").open("w", newline="", encoding="utf-8")
         csv_out = csv.writer(csv_file)
         csv_out.writerow(["time_s", "frame", "wheel", "speed"])
@@ -86,12 +92,16 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
                     writer_ovl.write(draw_overlay(frame.image, out.geometry, command, extra))
                     csv_out.writerow([f"{world.time_s:.3f}", frame.index,
                                       f"{command.steering:.1f}", f"{command.speed:.1f}"])
+            if writer_top is not None and top is not None:
+                st = world.car.state
+                writer_top.write(top.render(st.x, st.y, st.yaw, world.out_of_lane,
+                                            f"lap {world.score.laps}  t {world.time_s:5.1f}s"))
             for _ in range(steps_per_frame):
                 world.step(dt)
             if stop_on_exit and world.out_of_lane:
                 break
     finally:
-        for wr in (writer_raw, writer_ovl):
+        for wr in (writer_raw, writer_ovl, writer_top):
             if wr is not None:
                 wr.release()
         if csv_file is not None:
@@ -104,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--track", action="append", help="track name or .yaml (repeatable)")
     ap.add_argument("--duration", type=float, default=60.0)
-    ap.add_argument("--video", action="store_true", help="save original + overlay video and CSV")
+    ap.add_argument("--video", action="store_true",
+                    help="save the car camera (original + overlay), an overhead video (top.mp4) and CSV")
     args = ap.parse_args(argv)
     base = load_config(args.config)
     tracks = args.track or [base.sim.track]

@@ -14,13 +14,15 @@ log = logging.getLogger("rc_autodrive")
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RC Auto-Driver (Ex4)")
-    parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
+    parser.add_argument("--config", default="config.paper.yaml",
+                        help="profile (default config.paper.yaml, the real course tracks; "
+                             "config.yaml is the dark-road simulator profile)")
     parser.add_argument("--backend", choices=[b.value for b in Backend],
                         help="override the backend in config.yaml")
     parser.add_argument("--headless", action="store_true",
                         help="no window; start the race at once and run for --duration s")
     parser.add_argument("--duration", type=float, default=5.0, help="headless run time, s")
-    parser.add_argument("--track", help="simulator track, overrides sim.track (e.g. paper_hairpin)")
+    parser.add_argument("--track", help="simulator track, overrides sim.track (e.g. white_1, paper_hairpin)")
     args = parser.parse_args(argv)
 
     try:
@@ -34,6 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.track:
         cfg = replace(cfg, sim=replace(cfg.sim, track=args.track))
     setup_logging(cfg.logging.level, cfg.logging.json)
+    log.info("config", extra={
+        "file": args.config, "backend": cfg.backend.value, "lines": cfg.pilot.line_color,
+        "steering": cfg.pilot.steering_law,
+        "image": f"{cfg.timing.processing_size[0]}x{cfg.timing.processing_size[1]}"})
 
     from rc_autodrive.app import App
     try:

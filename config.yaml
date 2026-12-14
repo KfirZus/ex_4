@@ -50,7 +50,7 @@ race:
   duration_s: 60.0               # SRS FR-26/27
   straight_speed: 60             # % of throttle range; changed live with keys 1/2
   turn_speed: 35                 # %; keys 3/4; never above straight_speed (FR-23)
-  speed_step: 5                  # % per key press
+  speed_step: 1                  # % per key press (was 5: too coarse to tune, 2026-12-13)
   speeds_file: speeds.json       # SRS FR-24: last tuned speeds are saved here
 
 logging:

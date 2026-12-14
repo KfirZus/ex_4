@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
-COLUMNS = ("time_s", "frame", "wheel", "speed", "mode", "frame_age_ms", "proc_ms", "line_found")
+COLUMNS = ("time_s", "frame", "wheel", "speed", "mode", "frame_age_ms", "proc_ms", "line_found", "power")
 
 
 class CsvRecorder:
@@ -28,11 +28,13 @@ class CsvRecorder:
         self._t0 = time.monotonic()
 
     def write(self, *, frame: int, wheel: float, speed: float, mode: str,
-              frame_age_ms: float, proc_ms: float, line_found: bool) -> None:
+              frame_age_ms: float, proc_ms: float, line_found: bool,
+              power: float | None = None) -> None:
         with self._lock:
             self._writer.writerow((
                 f"{time.monotonic() - self._t0:.3f}", frame, f"{wheel:.1f}", f"{speed:.1f}",
                 mode, f"{frame_age_ms:.1f}", f"{proc_ms:.2f}", int(line_found),
+                "" if power is None else f"{power:.2f}",
             ))
 
     def close(self) -> None:

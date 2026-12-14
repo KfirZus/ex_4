@@ -9,7 +9,7 @@ benchmarks (SRS SIM-13). Video and command delays model the WiFi link
 from __future__ import annotations
 
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -19,6 +19,7 @@ from rc_autodrive.models import DriveCommand
 from rc_autodrive.sim.camera import FpvCamera
 from rc_autodrive.sim.car_model import BicycleCar
 from rc_autodrive.sim.track import Track
+from rc_autodrive.sim.vehicle import load_vehicle
 
 
 @dataclass
@@ -46,13 +47,20 @@ class SimWorld:
         self.cfg = cfg
         self.track = track or Track.build(cfg.sim)
         x, y, yaw = self.track.start_pose()
-        self.car = BicycleCar(cfg.car, x, y, yaw)
+        # A track that names the real car's spec file drives the sim car with it;
+        # the pilot keeps its own (measured) model, cfg.car (see sim.vehicle).
+        self.vehicle = load_vehicle(self.track.vehicle) if self.track.vehicle else None
+        base = self.vehicle.sim_car(cfg.car) if self.vehicle else cfg.car
+        car_cfg = replace(base, max_speed_mps=base.max_speed_mps * cfg.sim.real_speed_factor,
+                          max_steer_deg=base.max_steer_deg * cfg.sim.real_steer_factor)
+        self.car = BicycleCar(car_cfg, x, y, yaw)
         self.camera = FpvCamera(cfg.camera, cfg.sim, cfg.timing.processing_size, seed)
         self.time_s = 0.0
         self.score = Score(lap_times=[])
         self._commands: collections.deque[tuple[float, DriveCommand]] = collections.deque()
         self._applied = DriveCommand.neutral()
         self._progress_idx, _ = self.track.nearest(x, y)
+        self._lane_idx = self._progress_idx
         self._dist_since_lap = 0.0
         self._last_lap_t = 0.0
         self.offset_m = 0.0
@@ -90,7 +98,8 @@ class SimWorld:
         sc.sum_abs_offset += abs(offset)
         sc.sum_speed += st.speed_mps
         sc.max_offset_m = max(sc.max_offset_m, abs(offset))
-        if abs(offset) > self.track.half_width_m:
+        self._lane_idx = idx
+        if abs(offset) > self.track.lane_limit(idx, offset):
             sc.out_of_lane_s += dt
 
     def render(self) -> npt.NDArray[np.uint8]:
@@ -99,4 +108,4 @@ class SimWorld:
 
     @property
     def out_of_lane(self) -> bool:
-        return abs(self.offset_m) > self.track.half_width_m
+        return abs(self.offset_m) > self.track.lane_limit(self._lane_idx, self.offset_m)

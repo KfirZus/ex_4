@@ -36,7 +36,7 @@ from rc_autodrive.telemetry.overlay import draw_overlay
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Replay an FPV video through the pilot (open loop)")
     ap.add_argument("video", help="path to an .mp4 (or any file OpenCV can read)")
-    ap.add_argument("--config", default="config.yaml", help="profile, e.g. config.paper.yaml")
+    ap.add_argument("--config", default="config.paper.yaml", help="profile (default config.paper.yaml)")
     ap.add_argument("--no-window", action="store_true", help="no window: just save and print the summary")
     ap.add_argument("--no-save", action="store_true", help="do not write the overlay video and CSV")
     args = ap.parse_args(argv)

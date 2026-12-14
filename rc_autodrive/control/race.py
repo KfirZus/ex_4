@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -106,13 +107,17 @@ class RaceState:
         with self._lock:
             if self._started_at is None or self._mode not in (Mode.AUTO, Mode.MANUAL):
                 return False
+            if self._cfg.duration_s <= 0:
+                return False                  # no time limit (test drives)
             now = time.monotonic() if now is None else now
             return now - self._started_at >= self._cfg.duration_s
 
     def snapshot(self, now: float | None = None) -> RaceSnapshot:
         with self._lock:
             now = time.monotonic() if now is None else now
-            if self._started_at is None:
+            if self._cfg.duration_s <= 0:
+                left = math.inf
+            elif self._started_at is None:
                 left = self._cfg.duration_s
             else:
                 left = max(0.0, self._cfg.duration_s - (now - self._started_at))

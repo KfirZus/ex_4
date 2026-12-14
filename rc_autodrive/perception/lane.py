@@ -21,6 +21,8 @@ import numpy.typing as npt
 
 from rc_autodrive.config import CameraConfig, PilotConfig
 
+NEXT_DASH_DEG = 35.0   # across a gap the next dash lies within this angle of the line's floor direction
+
 
 @dataclass(frozen=True)
 class LaneGeometry:
@@ -80,14 +82,85 @@ class CenterLineDetector:
         self._cam = cam
         self._gray: npt.NDArray[np.uint8] | None = None
         self._sat: npt.NDArray[np.uint8] | None = None
+        self._paper_lim = float(cfg.paper_min_gray)
         self.bright_lines = cfg.line_color == "bright"   # set per frame when line_color is "auto"
         self._labels: npt.NDArray[np.int32] | None = None
         self._long: npt.NDArray[np.bool_] = np.zeros(1, bool)
         self._size: npt.NDArray[np.intp] = np.zeros(1, np.intp)
         self._last_x: float | None = None
+        self._bg_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))  # "the floor around"
+        self._kind_vote: float | None = None   # auto mode: > 0 white lines, < 0 black lines
 
     def reset(self) -> None:
         self._last_x = None
+
+    def _track_kind(self, floor: npt.NDArray[np.uint8], median: float) -> bool:
+        """Auto mode: True = white lines on a dark mat, False = black lines on paper.
+
+        Clearly bright or clearly dark floor decides alone (paper measured at
+        gray 95-175 on the 6401, the asphalt mat 26-66). In between, contrast:
+        on paper the lines are far darker than the floor, on asphalt far
+        brighter. The answer is voted over frames, since the track does not
+        change in a race: on 2026-12-13 a lamp's reflection on the paper plus
+        the gray floor beside it passed the contrast test for 100 frames, the
+        detector looked for white lines, and the car, put back on the track,
+        never started again.
+        """
+        cfg = self._cfg
+        if median >= cfg.auto_paper_gray:
+            bright = False
+        elif median <= cfg.auto_dark_mat_gray:
+            bright = True
+        else:
+            p2, p98 = np.percentile(floor, (2, 98))
+            bright = bool(p98 - median > median - p2)
+        vote = 1.0 if bright else -1.0
+        if self._kind_vote is None:
+            self._kind_vote = vote
+            return bright
+        self._kind_vote = 0.9 * self._kind_vote + 0.1 * vote
+        if self._kind_vote > 0.4:
+            return True
+        if self._kind_vote < -0.4:
+            return False
+        return self.bright_lines        # undecided: keep the last answer
+
+    def _next_dash(self, points: list[tuple[float, float]], xs: list[float], y: float,
+                   w: int, h: int) -> float | None:
+        """The next dash across a gap, when it is too far sideways in the image.
+
+        A line seen nearly across the image (the car came into a bend at a
+        steep angle) jumps far sideways between dashes, more than the row
+        tracker allows. On the floor the next dash is still close
+        (``max_gap_m``) and straight ahead along the line, while the edge line
+        runs beside it, so a candidate is accepted only within the gap
+        distance and within ``NEXT_DASH_DEG`` of the line's floor direction.
+        """
+        last = points[-1]
+        g = to_ground(np.array([last] + [[x, y] for x in xs], dtype=float), self._cam, w, h)
+        if len(g) != len(xs) + 1:
+            return None                   # a point above the horizon: no floor position
+        along = np.zeros(2)
+        if self._labels is not None:      # the dash's own long axis: a dash seen nearly
+            k = int(self._labels[int(last[1]), min(max(int(round(last[0])), 0), w - 1)])
+            along = self._axis[k]          # across the image covers too few rows to fit
+        if not along.any():
+            tail = to_ground(np.array([points[-6:][0], last], dtype=float), self._cam, w, h)
+            if len(tail) == 2 and float(np.hypot(*(tail[1] - tail[0]))) >= 0.01:
+                along = (tail[1] - tail[0]) / float(np.hypot(*(tail[1] - tail[0])))
+        if not along.any():
+            return None                   # direction unknown: do not guess
+        g = np.vstack([g[:1], g])         # keep indexing below: g[1] = last, g[2:] = candidates
+        best, best_cost = None, math.inf
+        for x, p in zip(xs, g[2:]):
+            step = p - g[1]
+            dist = float(np.hypot(*step))
+            if dist > self._cfg.max_gap_m or dist < 1e-6 or self._on_long_blob(x, int(y)):
+                continue                  # too far, or a solid (edge) line
+            ang = math.degrees(math.acos(min(1.0, abs(float(step @ along)) / dist)))  # either way along the axis
+            if ang <= NEXT_DASH_DEG and ang + 1000 * dist < best_cost:
+                best, best_cost = x, ang + 1000 * dist
+        return best
 
     def _track(self, mask: npt.NDArray[np.bool_], start_x: float, h: int, w: int,
                roi_top: int, top_limit: int) -> tuple[list[tuple[float, float]], int]:
@@ -104,6 +177,8 @@ class CenterLineDetector:
         expected = start_x
         points: list[tuple[float, float]] = []
         missed = 0
+        dxdy = 0.0          # sideways drift per row upward: a line seen at an angle (the car
+                            # turned against it, as in every curve) jumps far between dashes
         gaps = 0
         pieces: list[list[tuple[float, float]]] = []
         for y in range(h - 1, top_limit - 1, -2):
@@ -112,14 +187,27 @@ class CenterLineDetector:
             if xs.size:
                 splits = np.flatnonzero(np.diff(xs) > 1) + 1
                 limit = cfg.max_jump_px + 2.0 * missed
+                if points:
+                    expected = points[-1][0] + dxdy * (points[-1][1] - y)
+                far: list[float] = []
                 for run in np.split(xs, splits):
                     if run.size > max_run or not self._on_paper(y, run, w):
                         continue  # too wide, or not a line on the paper (frame edge, floor)
                     cx = float(run.mean())
                     if abs(cx - expected) <= limit and (best is None or abs(cx - expected) < abs(best - expected)):
                         best = cx
+                    elif abs(cx - expected) > limit:
+                        far.append(cx)
+                if best is None and far and missed >= 2 and len(points) >= 2 and cfg.max_gap_m > 0:
+                    best = self._next_dash(points, far, float(y), w, h)
             if best is not None and cfg.require_dashes and self._on_long_blob(best, y):
                 break                    # reached a solid line: the dashed line does not go there
+            if best is not None and points and missed >= 2 and cfg.max_gap_m > 0:
+                # Across a gap the next dash is a dash-gap away on the floor, not
+                # across the lane: no jumping to another line seen at an angle.
+                g = to_ground(np.array([points[-1], (best, float(y))]), self._cam, w, h)
+                if len(g) < 2 or float(np.hypot(*(g[0] - g[1]))) > cfg.max_gap_m:
+                    best = None
             if best is None:
                 missed += 1
                 if not points and y < roi_top:  # nothing at all in the near ROI
@@ -132,6 +220,11 @@ class CenterLineDetector:
             if not pieces or missed >= 2:
                 pieces.append([])
             pieces[-1].append((best, float(y)))
+            if points:
+                rows = points[-1][1] - y
+                step = (best - points[-1][0]) / rows
+                dxdy = step if len(points) == 1 else 0.6 * dxdy + 0.4 * step
+                dxdy = max(-3.0, min(3.0, dxdy))
             points.append((best, float(y)))
             expected = best
             missed = 0
@@ -160,9 +253,19 @@ class CenterLineDetector:
         left, right = int(run[0]) - 3, int(run[-1]) + 3
         if left < 0 or right >= w:
             return False
-        g, lim = self._gray[y], self._cfg.paper_min_gray
+        g, lim = self._gray[y], self._paper_lim
+        # The paper may start farther out than 3 px: a blurred dash (motion, dim
+        # light) has a wide gray rim, and a dash seen nearly along the row is
+        # long in it. Accept when the whole stretch darker than paper is no
+        # wider than a line; the floor beyond the paper is far wider.
         if not (g[left] >= lim and g[right] >= lim):
-            return False
+            dark_l = np.flatnonzero(g[:left + 1] >= lim)
+            dark_r = np.flatnonzero(g[right:] >= lim)
+            if not dark_l.size or not dark_r.size:
+                return False
+            max_run = self._cfg.max_line_px if self._cfg.max_line_px > 0 else w // 4
+            if (right + int(dark_r[0])) - int(dark_l[-1]) - 1 > max_run:
+                return False
         if self._sat is not None:
             smax = self._cfg.road_max_saturation
             return bool(self._sat[y, left] <= smax and self._sat[y, right] <= smax)
@@ -184,6 +287,7 @@ class CenterLineDetector:
         self._labels = labels
         self._long = np.zeros(count, bool)
         self._size = np.bincount(labels.ravel(), minlength=count)
+        self._axis = np.zeros((count, 2))   # a dash's direction on the floor (0 = unknown)
         for k in range(1, count):
             ys, xs = np.nonzero(labels == k)
             if len(xs) < 3:
@@ -196,8 +300,11 @@ class CenterLineDetector:
             g = to_ground(near, self._cam, w, h)
             if len(g) >= 3:
                 c = g - g.mean(axis=0)
-                proj = c @ np.linalg.svd(c, full_matrices=False)[2][0]   # along the blob
+                _, sv, vt = np.linalg.svd(c, full_matrices=False)
+                proj = c @ vt[0]                                           # along the blob
                 self._long[k] = float(proj.max() - proj.min()) > self._cfg.max_dash_m
+                if sv[0] > 2.0 * sv[1]:    # clearly elongated: its long axis is the line's direction
+                    self._axis[k] = vt[0]
 
     def _on_long_blob(self, x: float, y: int) -> bool:
         if self._labels is None:
@@ -205,8 +312,14 @@ class CenterLineDetector:
         k = self._labels[y, min(max(int(round(x)), 0), self._labels.shape[1] - 1)]
         return bool(k and self._long[k])
 
+    def _need(self, gaps: int) -> int:
+        """Line samples needed. Two or more real dashes prove the line with fewer:
+        seen at an angle (in curves) each dash covers only a few rows."""
+        n = self._cfg.min_points
+        return max(4, n // 2) if self._cfg.require_dashes and gaps > 0 else n
+
     def _acquire(self, mask: npt.NDArray[np.bool_], h: int, w: int, roi_top: int,
-                 top_limit: int) -> list[tuple[float, float]]:
+                 top_limit: int) -> tuple[list[tuple[float, float]], int]:
         """No lock: try the line candidates nearest the middle first.
 
         With ``require_dashes`` only a broken (dashed) line is accepted, so a
@@ -227,25 +340,43 @@ class CenterLineDetector:
         starts.sort(key=lambda x: abs(x - w / 2))
         for x0 in starts[:6]:
             points, gaps = self._track(mask, x0, h, w, roi_top, top_limit)
-            if len(points) >= cfg.min_points and (gaps > 0 or not cfg.require_dashes):
-                return points
-        return []
+            if len(points) >= self._need(gaps) and (gaps > 0 or not cfg.require_dashes):
+                return points, gaps
+        return [], 0
 
     def detect(self, image: npt.NDArray[np.uint8], lookahead_m: float) -> LaneGeometry:
         cfg = self._cfg
         h, w = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         roi_top, roi_bottom = int(cfg.near_roi[0] * h), int(cfg.near_roi[1] * h) - 1
+        floor = gray[roi_top:]
+        median = float(np.median(floor))
         if cfg.line_color == "auto":
-            # Which track is this? The floor right in front of the car decides:
-            # white paper -> dark lines; dark asphalt -> white lines.
-            self.bright_lines = float(np.median(gray[roi_top:])) < 128
+            self.bright_lines = self._track_kind(floor, median)
         else:
             self.bright_lines = cfg.line_color == "bright"
         self._sat = None
+        self._paper_lim = float(cfg.paper_min_gray)
         if not self.bright_lines:                            # black tape on white paper
-            mask = gray < cfg.line_threshold
-            blob_mask = mask
+            thr = cfg.line_threshold
+            if cfg.dark_line_ratio > 0:                      # darker exposure: threshold follows the paper
+                thr = min(thr, cfg.dark_line_ratio * median)
+                self._paper_lim = min(self._paper_lim, cfg.paper_ratio * median)
+            mask = gray < thr
+            extra = np.zeros_like(mask)
+            if cfg.colored_floor_sat > 0 and image.ndim == 3:
+                # On a colored mat black tape is first of all gray: on the pink mat
+                # (2026-12-13) a shiny dash had saturation 17-35 against 80-90 around
+                # it while its brightness almost matched the mat. Only on a clearly
+                # colored floor (median S ~100 on the mat; white paper under warm
+                # light ~50-60, and there the test fired on paper noise).
+                sat = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
+                if float(np.median(sat[roi_top:])) >= cfg.colored_floor_sat:
+                    bg_sat = cv2.morphologyEx(sat, cv2.MORPH_DILATE, self._bg_kernel)
+                    extra |= sat.astype(np.float32) < cfg.low_sat_ratio * bg_sat.astype(np.float32)
+            blob_mask = gray < self._paper_lim if cfg.dark_line_ratio > 0 else mask.copy()
+            mask |= extra                     # dashes found this way count as dashes too
+            blob_mask |= extra
             self._gray = gray
         else:                                                # white lines on a dark floor
             thr = cfg.bright_line_threshold if cfg.line_color == "auto" else cfg.line_threshold
@@ -264,24 +395,31 @@ class CenterLineDetector:
             self._find_blobs(blob_mask, h, w, roi_top, top_limit)
         far_row = int(np.clip(ground_row(lookahead_m, self._cam, w, h), top_limit, roi_top))
 
+        gaps = 0
         if self._last_x is not None:
             points, gaps = self._track(mask, self._last_x, h, w, roi_top, top_limit)
-            if cfg.require_dashes and len(points) >= cfg.min_points and gaps <= 0:
+            if cfg.require_dashes and gaps <= 0:
                 points = []          # locked onto a solid edge line: drop it and search again
         else:
             points = []
-        if len(points) < cfg.min_points:
-            points = self._acquire(mask, h, w, roi_top, top_limit)
+        if len(points) < self._need(gaps):
+            points, gaps = self._acquire(mask, h, w, roi_top, top_limit)
         pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
         in_near = pts[(pts[:, 1] >= roi_top) & (pts[:, 1] <= roi_bottom)] if len(pts) else pts
-        if len(in_near) < cfg.min_points:
+        if len(in_near) < self._need(gaps):
             self._last_x = None  # lost: search again from the middle next frame, not the old spot
             return LaneGeometry(w, h, pts, None, None, None, 0.0, (roi_top, roi_bottom), far_row)
 
         near_fit = np.polyfit(in_near[:, 1], in_near[:, 0], 1)  # FR-7
         y_near = (roi_top + roi_bottom) / 2
         x_near = float(np.polyval(near_fit, y_near))
-        self._last_x = float(np.polyval(near_fit, roi_bottom))
+        if cfg.require_dashes:
+            # Dashed line: next frame starts at the dash seen nearest the car. A
+            # straight fit through a bend's dashes, extended to the frame bottom,
+            # lands beside the line, on the edge line.
+            self._last_x = float(in_near[np.argmax(in_near[:, 1]), 0])
+        else:
+            self._last_x = float(np.polyval(near_fit, roi_bottom))
 
         span = pts[:, 1].max() - pts[:, 1].min()
         order = 2 if span > h * 0.25 and len(pts) >= 3 * cfg.min_points else 1

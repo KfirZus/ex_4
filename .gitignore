@@ -230,3 +230,6 @@ speeds.json
 *.mp4
 *.avi
 *.mov
+
+# Video frames extracted for analysis with ffmpeg (1 per second); rebuilt from the videos
+tmp/

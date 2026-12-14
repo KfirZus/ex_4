@@ -1,10 +1,12 @@
 """Paper track profile: black lines on white paper, low level camera (No. 6401)."""
 
+import math
 from dataclasses import replace
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from rc_autodrive.config import load_config
 from rc_autodrive.perception.lane import CenterLineDetector, ground_row, to_ground
@@ -17,7 +19,7 @@ PAPER = Path(__file__).resolve().parents[1] / "config.paper.yaml"
 def test_paper_profile_loads_and_renders_16_9() -> None:
     cfg = load_config(str(PAPER))
     assert cfg.pilot.line_color == "auto" and cfg.pilot.steering_law == "pursuit"
-    img = SimWorld(cfg).render()
+    img = SimWorld(replace(cfg, sim=replace(cfg.sim, track="paper_loop"))).render()  # a dash right ahead
     assert img.shape == (180, 320, 3)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     assert gray[-1].mean() > 150             # white paper under the car
@@ -50,13 +52,64 @@ def test_solid_edge_line_is_not_taken_for_the_center_line() -> None:
     assert geo.found and geo.near is not None and geo.near[0] > 150
 
 
+def _fast_car(cfg):  # type: ignore[no-untyped-def]
+    """The pilot's control law on a quick car with a short WiFi delay (laps in seconds)."""
+    return replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0),
+                   pilot=replace(cfg.pilot, latency_s=0.20),
+                   sim=replace(cfg.sim, video_delay_s=0.08, command_delay_s=0.04))
+
+
 def test_pursuit_drives_the_hairpin_track() -> None:
-    cfg = load_config(str(PAPER))
+    cfg = _fast_car(load_config(str(PAPER)))
     cfg = replace(cfg, sim=replace(cfg.sim, track="paper_hairpin"))
-    result = run(cfg, duration_s=25.0, stop_on_exit=True)
-    assert result.score.time_s >= 24.9           # never left the lane
+    result = run(cfg, duration_s=35.0, stop_on_exit=True)    # slower in the bends: a lap takes longer
+    assert result.score.time_s >= 34.9           # never left the lane
     assert result.score.laps >= 1
     assert result.score.max_offset_m < 0.5 * cfg.sim.lane_half_width_m
+
+
+def test_measured_car_and_delay_stay_in_the_lane() -> None:
+    """The profile as measured on the real car: slow, 0.33 s delay."""
+    cfg = load_config(str(PAPER))
+    assert cfg.pilot.latency_s >= 0.3 and cfg.car.max_speed_mps < 0.3
+    cfg = replace(cfg, sim=replace(cfg.sim, track="paper_s"))
+    result = run(cfg, duration_s=45.0, stop_on_exit=True)
+    assert result.score.time_s >= 44.9
+    assert result.score.max_offset_m < 0.5 * cfg.sim.lane_half_width_m
+
+
+def test_tight_bend_is_not_cut_when_the_steering_model_is_right() -> None:
+    """Real run 2026-12-12: in a right bend of ~0.07-0.1 m radius the car drove
+    4-5 cm inside. The car's full lock measured 17-22 /m (turn rate / floor
+    speed), the old model said 9 /m (22 deg): every command turned it ~2x
+    harder than the pilot expected. Same bend in the simulator, car as measured."""
+    cfg = load_config(str(PAPER))
+    real_deg = 41.0                                       # measured lock, ~19 /m
+
+    def worst(model_deg: float) -> float:
+        c = replace(cfg, car=replace(cfg.car, max_steer_deg=model_deg),
+                    sim=replace(cfg.sim, track="tight_r09_90", real_steer_factor=real_deg / model_deg))
+        result = run(c, duration_s=30.0, stop_on_exit=True)   # 0.5 m straight, the bend, and on
+        assert result.score.time_s >= 29.9                     # never left the lane
+        return result.score.max_offset_m
+
+    good = worst(cfg.car.max_steer_deg)
+    assert good < 0.02
+    assert worst(22.0) > good + 0.005          # the old model cuts deeper (with the 12-12 pilot: 3.7 cm)
+
+
+def test_wrong_car_model_drives_off_like_the_real_run() -> None:
+    """Pilot believes the old guesses (0.83 m/s, 28 deg) but the car is the measured one:
+    it takes back its own steering and leaves the lane, as the real car did on 2026-12-09."""
+    cfg = load_config(str(PAPER))
+    cfg = replace(cfg, race=replace(cfg.race, turn_speed=cfg.race.straight_speed))  # as then: no slowing
+    real_speed, real_steer = 0.15, 14.0          # the car as measured on that run
+    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0),
+                  sim=replace(cfg.sim, track="paper_loop",
+                              real_speed_factor=real_speed / 0.83,
+                              real_steer_factor=real_steer / 28.0))
+    result = run(cfg, duration_s=60.0, stop_on_exit=True)
+    assert result.score.time_s < 59.0
 
 
 def test_replay_runs_a_video_through_the_pilot(tmp_path: Path) -> None:
@@ -109,3 +162,433 @@ def test_auto_mode_rejects_edge_line_and_paint_without_dashes() -> None:
     cv2.line(img, (20, 179), (300, 110), (235, 235, 235), 5)            # only a solid edge line
     cv2.rectangle(img, (130, 140), (190, 179), (40, 200, 230), -1)      # and yellow paint
     assert not CenterLineDetector(cfg.pilot, cfg.camera).detect(img, 0.12).found
+
+
+def test_dim_camera_paper_is_still_a_paper_track() -> None:
+    """The 6401's own camera shows the white paper at gray ~120, not ~200: auto
+    mode must still see dark lines (it decides by contrast, not brightness)."""
+    cfg = load_config(str(PAPER))
+    img = np.full((180, 320, 3), 120, np.uint8)                        # dim white paper
+    for y in range(179, 95, -20):                                        # black dashes
+        cv2.line(img, (160, y), (160, y - 9), (25, 25, 25), 5)
+    det = CenterLineDetector(cfg.pilot, cfg.camera)
+    geo = det.detect(img, 0.12)
+    assert not det.bright_lines
+    assert geo.found and geo.near is not None and abs(geo.near[0] - 160) < 10
+
+
+def test_single_false_find_does_not_restart_a_lost_car() -> None:
+    """Real run 2026-12-10: after the line was lost, lone false finds kept the car
+    going at full lock for 2 s. A lost line must come back for several frames in a row."""
+    from rc_autodrive.control.lane_pilot import RECOVER_FRAMES, LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Frame, Mode
+    from rc_autodrive.perception.lane import LaneGeometry
+
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Frame, Mode
+
+    cfg = load_config(str(PAPER))
+    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    race = RaceSnapshot(Mode.AUTO, 1e9, 35, 35)
+    lost = LaneGeometry(320, 180, np.zeros((0, 2)), None, None, None, 0.0, (100, 170), 110)
+    found_geo = LaneGeometry(320, 180, np.array([[160.0, 170.0], [160.0, 110.0]]), np.array([0.0, 160.0]),
+                             (160.0, 140.0), None, 0.0, (100, 170), 110)
+    img = np.zeros((180, 320, 3), np.uint8)
+    seq = [True] * 10 + [False] * 40 + [True] + [False] * 3 + [True] + [False] * 3
+    t = 0.0
+    pilot._last_seen = 0.0
+    speeds = []
+    for f in seq:
+        pilot._detector.detect = lambda image, look, g=(found_geo if f else lost): g  # type: ignore[method-assign]
+        out = pilot.decide(Frame(img, int(t * 25), t), race, now=t)
+        speeds.append(out.command.speed)
+        t += 0.04
+    assert speeds[9] > 0                         # driving on the line
+    assert speeds[49] == 0.0                     # lost > lost_stop_s: stopped
+    assert all(s == 0.0 for s in speeds[50:])    # lone finds did not restart it
+    assert RECOVER_FRAMES >= 2
+
+
+def _image_points(cfg, floor):  # type: ignore[no-untyped-def]
+    """Floor points (forward, left) in m -> image points of the level paper-profile camera."""
+    import math
+    w, h = cfg.timing.processing_size
+    f = (w / 2) / math.tan(math.radians(cfg.camera.hfov_deg) / 2)
+    return np.array([[w / 2 - f * left / fwd, h / 2 + f * cfg.camera.height_m / fwd] for fwd, left in floor])
+
+
+def _pursue(cfg, floor, frames=1):  # type: ignore[no-untyped-def]
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Mode
+    from rc_autodrive.perception.lane import LaneGeometry
+
+    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    w, h = cfg.timing.processing_size
+    pts = _image_points(cfg, floor)
+    geo = LaneGeometry(w, h, pts, np.array([0.0, w / 2]), (float(pts[0, 0]), float(pts[0, 1])),
+                       None, 0.0, (111, 179), 110)
+    for _ in range(frames):
+        out = pilot._pursuit(geo, RaceSnapshot(Mode.AUTO, 1e9, 35, 35))
+    assert out is not None
+    return out.command.steering
+
+
+def test_short_angled_line_is_extended_not_chased() -> None:
+    """Real run 2026-12-10: in a curve only one dash, 3 cm of line, was seen, at the
+    left and heading right. Aiming at its far end, 8 cm away and still to the left,
+    turned the wheel hard left; continued, the line crosses straight ahead."""
+    cfg = load_config(str(PAPER))
+    cfg = replace(cfg, pilot=replace(cfg.pilot, lookahead_margin_m=0.10))   # as on that run
+    floor = [(0.045 + 0.0031 * i, 0.034 - 0.002 * i) for i in range(12)]  # 4.5-7.9 cm, 3.4 -> 1.2 cm left
+    assert _pursue(cfg, floor) >= 45     # the line crosses ahead: about straight, not a hard left
+
+
+def test_lane_offset_drives_beside_the_line() -> None:
+    cfg = load_config(str(PAPER))
+    floor = [(0.05 + 0.01 * i, 0.0) for i in range(12)]                    # straight ahead, centered
+    assert abs(_pursue(cfg, floor) - 50) < 1
+    right = replace(cfg, pilot=replace(cfg.pilot, lane_offset_m=0.024))
+    assert _pursue(right, floor) > 55                                       # steer right, off the line
+
+
+def test_sharp_bend_turns_in_early_on_any_track() -> None:
+    """A line that bends left tighter than the car can turn: steer left harder than
+    plain pursuit, from what this frame shows (no map)."""
+    cfg = load_config(str(PAPER))
+    r = 0.95 * cfg.car.wheelbase_m / math.tan(math.radians(cfg.car.max_steer_deg))  # left arc, tighter than the lock
+    d = 0.9 * r / 11                                       # 5+ cm of line: enough to see the bend
+    bend = [(0.045 + d * i, r - math.sqrt(r * r - (d * i) ** 2)) for i in range(12)]
+    # bend_outer_m 0: the outer-lane shift would steer away from this bend at first
+    off = replace(cfg, pilot=replace(cfg.pilot, pursuit_sharp_frac=0.0, pursuit_smoothing=0.0, bend_outer_m=0.0))
+    on = replace(cfg, pilot=replace(cfg.pilot, pursuit_sharp_frac=0.7, pursuit_smoothing=0.0, bend_outer_m=0.0))
+    plain = _pursue(off, bend, frames=6)
+    early = _pursue(on, bend, frames=6)                # the bend is averaged over a few frames
+    assert plain < 50 and early < plain - 2            # left, and harder
+
+
+def test_straight_line_is_not_a_bend() -> None:
+    cfg = load_config(str(PAPER))
+    floor = [(0.05 + 0.01 * i, 0.002 * (-1) ** i) for i in range(12)]      # straight, with dash noise
+    assert abs(_pursue(cfg, floor) - 50) < 3
+
+
+def _project(cam, fwd, left, w=320, h=180):  # type: ignore[no-untyped-def]
+    """Floor point -> image pixel (the inverse of to_ground), checked against it."""
+    f = (w / 2) / math.tan(math.radians(cam.hfov_deg) / 2)
+    x, y = w / 2 - f * left / fwd, ground_row(fwd, cam, w, h)
+    back = to_ground(np.array([[x, y]]), cam, w, h)[0]
+    assert abs(back[0] - fwd) < 1e-3 and abs(back[1] - left) < 1e-3
+    return x, y
+
+
+def test_line_seen_nearly_across_the_image_is_followed() -> None:
+    """Coming into a bend at a steep angle (camera_6, frame 712) the dashed line
+    runs almost across the image: dashes far apart sideways, few rows each, and
+    blurred in dim light. It must still be found, and the edge line beside it
+    must not be taken instead."""
+    cfg = load_config(str(PAPER))
+    cam = cfg.camera
+    img = np.full((180, 320, 3), 125, np.uint8)                        # dim paper, like the 6401
+    ang = math.radians(62)                                              # line at 62 deg to the car
+    along = np.array([math.cos(ang), math.sin(ang)])
+    normal = np.array([-along[1], along[0]])
+    start = np.array([0.05, -0.015])
+    for k in range(4):                                                  # 2 cm dash, 2 cm gap
+        a, b = start + along * 0.04 * k, start + along * (0.04 * k + 0.02)
+        cv2.line(img, tuple(int(v) for v in _project(cam, *a)), tuple(int(v) for v in _project(cam, *b)),
+                 (25, 25, 25), 4)
+    edge = [start - normal * 0.045 + along * t for t in np.linspace(-0.05, 0.3, 60)]   # solid edge line beside it
+    edge_px = [tuple(int(v) for v in _project(cam, *p)) for p in edge if p[0] > 0.035]
+    for p, q in zip(edge_px, edge_px[1:]):
+        cv2.line(img, p, q, (25, 25, 25), 4)
+    img = cv2.GaussianBlur(img, (9, 9), 3)                              # motion blur / soft focus
+    geo = CenterLineDetector(cfg.pilot, cfg.camera).detect(img, 0.12)
+    assert geo.found
+    g = to_ground(geo.points, cam, 320, 180)
+    off = (g - start) @ normal                                         # distance from the dashed line
+    assert np.abs(off).max() < 0.01
+
+
+def test_bend_is_read_right_when_the_line_runs_across_the_car() -> None:
+    """Run 2026-12-12, frames 850-880: inside a right bend the line ran ~60 deg
+    across the car, and the old left = f(forward) fit read it as a LEFT bend of
+    10-15 /m. The bend estimate must give the sign and size in any direction."""
+    from rc_autodrive.control.lane_pilot import line_curvature
+
+    r, h0 = 0.09, math.radians(-60)                      # right bend, line heading 60 deg to the right
+    th = np.linspace(0.0, 0.8, 12)
+    arc = np.stack([r * np.sin(th), -r * (1 - np.cos(th))], axis=1)
+    rot = np.array([[math.cos(h0), -math.sin(h0)], [math.sin(h0), math.cos(h0)]])
+    pts = arc @ rot.T + [0.05, 0.03]
+    assert abs(line_curvature(pts[:, 0], pts[:, 1]) - (-1 / r)) < 1.5
+    left = np.stack([r * np.sin(th), r * (1 - np.cos(th))], axis=1) + [0.045, 0.0]
+    assert abs(line_curvature(left[:, 0], left[:, 1]) - 1 / r) < 1.5
+    zigzag = 0.002 * (-1.0) ** np.arange(12)              # straight, with dash noise
+    assert abs(line_curvature(np.linspace(0.05, 0.2, 12), zigzag)) < 0.5
+
+
+def test_lamp_glare_does_not_switch_the_paper_track_to_white_lines() -> None:
+    """Run 2026-12-13: the car stood on the paper beside a lamp's reflection and
+    the gray floor; one frame's contrast said 'white lines on asphalt', the
+    detector looked for white lines and never found the dashes again."""
+    cfg = load_config(str(PAPER))
+    det = CenterLineDetector(cfg.pilot, cfg.camera)
+    paper = np.full((180, 320, 3), 150, np.uint8)
+    for y in range(179, 115, -16):
+        cv2.line(paper, (160, y), (160, y - 7), (25, 25, 25), 5)
+    for _ in range(5):
+        assert det.detect(paper, 0.10).found and not det.bright_lines
+    glare = paper.copy()
+    glare[112:, 200:] = 90                                   # gray floor beyond the paper
+    cv2.ellipse(glare, (120, 150), (30, 25), 0, 0, 360, (255, 255, 255), -1)   # lamp reflection
+    for _ in range(20):
+        geo = det.detect(glare, 0.10)
+        assert not det.bright_lines and geo.found
+
+
+def test_dark_mat_is_still_found_in_auto_mode_after_paper() -> None:
+    cfg = load_config(str(PAPER))
+    det = CenterLineDetector(cfg.pilot, cfg.camera)
+    mat = np.full((180, 320, 3), (70, 55, 45), np.uint8)
+    for y in range(179, 95, -20):
+        cv2.line(mat, (160, y), (160, y - 9), (235, 235, 235), 4)
+    det.detect(np.full((180, 320, 3), 150, np.uint8), 0.10)   # one paper frame first
+    for _ in range(15):
+        det.detect(mat, 0.10)
+    assert det.bright_lines and det.detect(mat, 0.10).found
+
+
+def test_glossy_tape_on_a_colored_mat_is_found_by_its_saturation() -> None:
+    """Run 2026-12-13 on a pink mat: shiny black tape looked as bright as the mat
+    (a dark outline, a light middle), the line was lost 0.5 s after the start.
+    In saturation the tape is gray against the colored mat."""
+    cfg = load_config(str(PAPER))
+    mat = np.full((180, 320, 3), (150, 95, 165), np.uint8)       # BGR pink, gray ~118, S ~108
+    for y in range(179, 100, -18):                               # gray dashes, as bright as the mat
+        cv2.line(mat, (160, y), (160, y - 8), (118, 118, 118), 4)
+    on = CenterLineDetector(cfg.pilot, cfg.camera)
+    off = CenterLineDetector(replace(cfg.pilot, colored_floor_sat=0.0), cfg.camera)
+    assert on.detect(mat, 0.10).found
+    assert not off.detect(mat, 0.10).found
+    paper = np.full((180, 320, 3), (120, 150, 175), np.uint8)    # warm-lit paper, S ~80, below the gate
+    hsv = cv2.cvtColor(paper, cv2.COLOR_BGR2HSV)
+    assert float(np.median(hsv[:, :, 1])) < cfg.pilot.colored_floor_sat
+    assert not on.detect(paper, 0.10).found                     # no line made up from nothing
+
+
+def test_no_throttle_right_after_the_camera_stalls() -> None:
+    """Run 2026-12-13: a ~5 s camera stall just before the start; afterwards the
+    picture lagged and the car drove 0.8 s on a frozen image off the mat."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Frame, Mode
+
+    cfg = load_config(str(PAPER))
+    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    race = RaceSnapshot(Mode.AUTO, 1e9, cfg.race.straight_speed, cfg.race.turn_speed)
+    img = np.full((180, 320, 3), 150, np.uint8)
+    for y in range(179, 100, -18):
+        cv2.line(img, (160, y), (160, y - 8), (25, 25, 25), 4)
+    t = 0.0
+    for _ in range(30):
+        out = pilot.decide(Frame(img, 0, t), race, now=t)
+        t += 0.04
+    assert out.command.speed > 0
+    t += 2.0                                                   # the stream stalls
+    held = []
+    for _ in range(40):
+        held.append(pilot.decide(Frame(img, 0, t), race, now=t).command.speed)
+        t += 0.04
+    assert all(v == 0 for v in held[:24]) and held[-1] > 0    # ~1 s hold, then drives on
+
+
+def test_no_race_timer_when_duration_is_zero(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """2026-12-13: test drives need more than a minute of video; duration_s 0 = no limit."""
+    from rc_autodrive.config import RaceConfig
+    from rc_autodrive.control.race import RaceState
+
+    race = RaceState(RaceConfig(duration_s=0, speeds_file=str(tmp_path / "s.json")))
+    race.start_race(now=0.0)
+    assert not race.timer_expired(now=3600.0)
+    timed = RaceState(RaceConfig(duration_s=60, speeds_file=str(tmp_path / "s.json")))
+    timed.start_race(now=0.0)
+    assert timed.timer_expired(now=61.0)
+
+
+def test_sharp_bend_is_taken_on_its_outside() -> None:
+    """Pink mat 2026-12-13: the car entered a hairpin on its inside and, at full lock,
+    could not make it. In a sharp bend the pilot aims beside the line, to the bend's
+    outside; a gentle bend is followed on the line."""
+    cfg = load_config(str(PAPER))
+    assert cfg.pilot.bend_outer_m > 0
+    cfg = replace(cfg, pilot=replace(cfg.pilot, pursuit_smoothing=0.0))
+    off = replace(cfg, pilot=replace(cfg.pilot, bend_outer_m=0.0))
+
+    def right_bend(r):  # type: ignore[no-untyped-def]
+        d = 0.9 * min(r, 0.12) / 11
+        return [(0.045 + d * i, -(r - math.sqrt(r * r - (d * i) ** 2))) for i in range(12)]
+
+    sharp = right_bend(0.08)
+    assert _pursue(cfg, sharp, frames=8) < _pursue(off, sharp, frames=8) - 3   # less right: wider
+    gentle = right_bend(0.5)
+    assert abs(_pursue(cfg, gentle, frames=8) - _pursue(off, gentle, frames=8)) < 1
+
+
+def test_line_lost_in_a_turn_keeps_turning_longer() -> None:
+    """Real run 2026-12-13: 12 of 14 losses came at full lock, the line leaving the view
+    on the inside of the bend. Lost in a turn: full lock that way, and stop only after
+    lost_turn_stop_s; lost on a straight: stop after lost_stop_s as before."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Frame, Mode
+
+    cfg = load_config(str(PAPER))
+    p = cfg.pilot
+    assert p.lost_turn_min > 0 and p.lost_turn_stop_s > p.lost_stop_s
+    w, h = cfg.timing.processing_size
+    blank = np.full((h, w, 3), 200, np.uint8)                 # no line anywhere
+    race = RaceSnapshot(Mode.AUTO, 1e9, 35, 30)
+
+    def run(steering, t):  # type: ignore[no-untyped-def]
+        pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        pilot._steering, pilot._speed, pilot._last_seen = steering, 30.0, 0.0
+        out = None
+        for i in range(1, int(t / 0.04) + 1):
+            out = pilot._decide(Frame(blank, i, i * 0.04), race, i * 0.04)
+        assert out is not None and not out.line_found
+        return out.command
+
+    mid = (p.lost_stop_s + p.lost_turn_stop_s) / 2
+    turning = run(88.0, mid)
+    assert turning.steering == 100.0 and turning.speed > 0      # full right lock, still going
+    assert run(12.0, mid).steering == 0.0                       # left too
+    straight = run(55.0, mid)
+    assert straight.speed == 0.0                                 # lost on a straight: stopped
+    assert run(88.0, p.lost_turn_stop_s + 0.3).speed == 0.0     # and a turn stops in the end
+
+
+def test_clear_straight_gets_a_boost_and_a_bend_takes_it_away() -> None:
+    """2026-12-13: on long straights it held straight_speed. With the line straight as far
+    as the camera sees, the speed builds up to boost_pct more; a bend in view: none."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Mode
+    from rc_autodrive.perception.lane import LaneGeometry
+
+    cfg = load_config(str(PAPER))
+    assert cfg.pilot.boost_pct > 0
+    w, h = cfg.timing.processing_size
+    race = RaceSnapshot(Mode.AUTO, 1e9, 35, 30)
+
+    def geo_of(floor):  # type: ignore[no-untyped-def]
+        pts = _image_points(cfg, floor)
+        return LaneGeometry(w, h, pts, np.array([0.0, w / 2]), (float(pts[0, 0]), float(pts[0, 1])),
+                            None, 0.0, (111, 179), 110)
+
+    def speeds(*parts, pilot=None):  # type: ignore[no-untyped-def]
+        pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        out = []
+        for floor, frames in parts:
+            geo = geo_of(floor)
+            for _ in range(frames):
+                pilot._now = len(out) * 0.04
+                o = pilot._pursuit(geo, race)
+                assert o is not None
+                out.append(o.command.speed)
+        return out
+
+    line = [(0.05 + 0.01 * i, 0.0) for i in range(14)]                       # 5..18 cm, dead ahead
+    r = 0.10
+    curve = [(0.05 + 0.006 * i, r - math.sqrt(r * r - (0.006 * i) ** 2)) for i in range(12)]
+    straight = speeds((line, 70))
+    assert straight[-1] == pytest.approx(35 + cfg.pilot.boost_pct)
+    settle = int(cfg.pilot.boost_settle_s / 0.04)
+    assert max(straight[:settle - 1]) <= 35.0                                # right after a turn: no boost yet
+    assert straight[settle + 5] < straight[-1]                               # built up, not at once
+    assert max(speeds((curve, 40))) <= 35.0
+    assert max(speeds(([(0.05 + 0.01 * i, 0.0) for i in range(5)], 40))) <= 35.0   # only 9 cm seen
+
+    # 2026-12-13: a boost cut by a corner is paid back under turn_speed for boost_brake_s
+    s = speeds((line, 70), (curve, 40))
+    brake = int(cfg.pilot.boost_brake_s / 0.04)
+    assert max(s[71:70 + brake]) <= 30 - cfg.pilot.boost_pct + 1e-6
+    assert s[-1] > 30 - cfg.pilot.boost_pct                                  # and only for a while
+
+
+def test_battery_text() -> None:
+    from rc_autodrive.app import battery_text
+
+    assert "?" in battery_text(None)
+    assert "100%" in battery_text(3.5)
+    assert "LOW" in battery_text(0.7)
+    assert " 50%" in battery_text(1.8)
+
+
+
+# --- track #1: the real white board, exact from its overhead photo (2026-12-14) ---
+
+def test_white_1_is_the_real_board() -> None:
+    """tracks/white_1: drawn from the rectified photo of the 100 x 70 cm board, so the
+    lap, the lane width and the start (blue line, heading down the right straight,
+    clockwise) are the board's own."""
+    from rc_autodrive.sim.track import Track
+
+    cfg = load_config(str(PAPER))
+    t = Track.build(replace(cfg.sim, track="white_1"))
+    assert t.mat_rect == pytest.approx((0.0, 0.0, 0.70, 1.00))
+    assert 3.0 < t.length_m < 3.4                        # 3.2 m around the dashes
+    assert t.half_widths is not None
+    width = t.half_widths.sum(axis=1)
+    assert 0.08 < float(np.median(width)) < 0.12         # ~10.5 cm between the solid lines
+    x, y, yaw = t.start_pose()
+    assert (x, y) == pytest.approx((0.64, 0.49), abs=0.01)
+    assert math.degrees(yaw) == pytest.approx(-90, abs=5)  # down the right straight
+    area = 0.5 * float(np.sum(t.center[:, 0] * np.roll(t.center[:, 1], -1)
+                              - np.roll(t.center[:, 0], -1) * t.center[:, 1]))
+    assert area < 0                                       # clockwise seen from above
+    assert t.texture[..., :].min() < 20                   # the black lines are drawn
+
+
+def test_white_1_drives_the_sim_car_with_the_real_car_spec() -> None:
+    """vehicle/real_car.yaml: the spec's 3 km/h is the sim car's top speed; what the
+    spec leaves out (wheelbase, steering lock) stays as measured in the profile."""
+    cfg = load_config(str(PAPER))
+    world = SimWorld(replace(cfg, sim=replace(cfg.sim, track="white_1")))
+    assert world.vehicle is not None
+    assert world.car.cfg.max_speed_mps == pytest.approx(3 / 3.6)
+    assert world.car.cfg.wheelbase_m == cfg.car.wheelbase_m
+    assert world.car.cfg.max_steer_deg == cfg.car.max_steer_deg
+    assert world.vehicle.length_m == pytest.approx(0.068) and world.vehicle.width_m == pytest.approx(0.032)
+
+
+def test_pilot_drives_white_1_at_the_measured_speed() -> None:
+    """With the car as fast as measured on the real car (config car.max_speed_mps, not
+    the spec's 3 km/h), the pilot follows the board's own dashes through the first
+    corner and the S without leaving the lane."""
+    cfg = load_config(str(PAPER))
+    factor = cfg.car.max_speed_mps / (3 / 3.6)
+    cfg = replace(cfg, sim=replace(cfg.sim, track="white_1", real_speed_factor=factor))
+    result = run(cfg, duration_s=30.0, stop_on_exit=True)
+    assert result.score.out_of_lane_s == 0.0
+    assert result.score.max_offset_m < 0.03
+    assert result.score.mean_speed_mps > 0.03
+
+
+def test_overhead_video_of_a_sim_run(tmp_path: Path) -> None:
+    """benchmark --video also writes top.mp4: the board from above with the car on it."""
+    from rc_autodrive.sim.topview import TopView
+
+    cfg = load_config(str(PAPER))
+    world = SimWorld(replace(cfg, sim=replace(cfg.sim, track="white_1")))
+    top = TopView(world.track, car_length_m=0.068, car_width_m=0.032)
+    x, y, yaw = world.track.start_pose()
+    img = top.render(x, y, yaw)
+    assert img.shape[1::-1] == top.size and top.size[0] % 2 == 0 and top.size[1] % 2 == 0
+    px, py = (int(v) for v in top.px(x, y))
+    assert tuple(img[py, px]) == (0, 200, 255)            # the car, drawn where it is
+    run(replace(cfg, sim=replace(cfg.sim, track="paper_s")), duration_s=0.5, video_dir=tmp_path)
+    cap = cv2.VideoCapture(str(tmp_path / "top.mp4"))
+    assert cap.isOpened() and int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) > 5

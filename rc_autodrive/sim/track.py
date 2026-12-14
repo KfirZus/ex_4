@@ -4,12 +4,20 @@ A track is a closed centerline through control points (meters). It is
 smoothed with a Catmull-Rom spline and resampled every few millimeters. The
 floor texture is painted from it: two solid outer boundaries and the dashed
 center line, with the dash and gap lengths from the config.
+
+A track can instead be a folder ``tracks/<name>/track.yaml`` with a ``mat``
+image: the real board photographed from above and rectified, so its lines are
+drawn exactly as they are on the real board (no synthetic dashes). The lane
+edges are then the board's own solid lines, measured left and right of every
+centerline point. Such a track can name a ``vehicle`` file with the real car's
+specs (see ``rc_autodrive.sim.vehicle``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -22,11 +30,26 @@ FloatArray = npt.NDArray[np.float64]
 TRACKS_DIR = Path(__file__).resolve().parents[2] / "tracks"
 
 
-def load_points(name: str) -> FloatArray:
+PROJECT_DIR = TRACKS_DIR.parent
+
+
+def track_path(name: str) -> Path:
+    """tracks/<name>.yaml, tracks/<name>/track.yaml, or a path to a .yaml."""
     path = Path(name)
-    if not path.suffix:
-        path = TRACKS_DIR / f"{name}.yaml"
+    if path.suffix:
+        return path
+    folder = TRACKS_DIR / name / "track.yaml"
+    return folder if folder.exists() else TRACKS_DIR / f"{name}.yaml"
+
+
+def load_track_data(name: str) -> tuple[Path, dict[str, Any]]:
+    path = track_path(name)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return path, data
+
+
+def load_points(name: str) -> FloatArray:
+    path, data = load_track_data(name)
     pts = np.asarray(data["points"], dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 4:
         raise ValueError(f"{path}: need at least 4 [x, y] points")
@@ -63,15 +86,22 @@ class Track:
     texture: npt.NDArray[np.uint8]  # BGR top-down floor
     origin: tuple[float, float]     # world (x, y) of texture pixel (0, 0) top-left corner
     m_per_px: float = 0.004         # texture resolution, meters per texture pixel
+    half_widths: FloatArray | None = None  # (N, 2) lane edge left / right of each point (mat tracks)
+    vehicle: Path | None = None     # the real car's spec file the track names
+    mat_rect: tuple[float, float, float, float] | None = None  # board x0, y0, x1, y1 (mat tracks)
 
     @classmethod
     def build(cls, cfg: SimConfig, step_m: float = 0.005, seed: int = 1) -> "Track":
+        path, data = load_track_data(cfg.track)
         center = catmull_rom_closed(load_points(cfg.track), step_m)
         d = np.diff(np.vstack([center, center[:1]]), axis=0)
         heading = np.arctan2(d[:, 1], d[:, 0])
         seg = np.linalg.norm(d, axis=1)
         s = np.concatenate([[0.0], np.cumsum(seg)[:-1]])
         length = float(seg.sum())
+        vehicle = PROJECT_DIR / data["vehicle"] if data.get("vehicle") else None
+        if data.get("mat"):
+            return cls._build_mat(cfg, path.parent, data["mat"], center, heading, s, length, vehicle, seed)
 
         mpp = cfg.texture_m_per_px
         margin = cfg.lane_half_width_m + 0.8
@@ -123,7 +153,53 @@ class Track:
             elif start is not None:
                 cv2.polylines(tex8, [pts[start:i]], False, cfg.line_bgr, lw, cv2.LINE_AA, 4)
                 start = None
-        return cls(center, heading, s, length, cfg.lane_half_width_m, tex8, (float(x0), float(y1)), mpp)
+        return cls(center, heading, s, length, cfg.lane_half_width_m, tex8, (float(x0), float(y1)), mpp,
+                   vehicle=vehicle)
+
+    @classmethod
+    def _build_mat(cls, cfg: SimConfig, folder: Path, mat: dict[str, Any], center: FloatArray,
+                   heading: FloatArray, s: FloatArray, length: float, vehicle: Path | None,
+                   seed: int) -> "Track":
+        """Floor texture from the real board: its own lines, at the photo's resolution."""
+        img = cv2.imread(str(folder / mat["image"]), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError(f"{folder / mat['image']}: cannot read the mat image")
+        mpp = float(mat["m_per_px"])
+        bx0, by1 = (float(v) for v in mat["origin"])          # world of the image's top-left
+        bw, bh = img.shape[1] * mpp, img.shape[0] * mpp
+        margin = 0.8                                           # floor around the board
+        x0, y1 = bx0 - margin, by1 + margin
+        w = int(round((bw + 2 * margin) / mpp))
+        h = int(round((bh + 2 * margin) / mpp))
+        floor_bgr = tuple(mat.get("floor_bgr", cfg.floor_bgr))
+        rng = np.random.default_rng(seed)
+        tex = np.empty((h, w, 3), np.float32)
+        tex[:] = floor_bgr
+        if cfg.floor_texture_noise > 0:
+            noise = rng.normal(0, cfg.floor_texture_noise, (h // 8 + 1, w // 8 + 1)).astype(np.float32)
+            tex += np.asarray(cv2.resize(noise, (w, h), interpolation=cv2.INTER_CUBIC), np.float32)[:, :, None]
+        layers = img.astype(np.float32) / 255.0                # B solid, G dashes / marks, R start line
+        line_a = np.maximum(layers[:, :, 0], layers[:, :, 1])[:, :, None]
+        start_a = layers[:, :, 2][:, :, None]
+        paper = np.empty(img.shape, np.float32)
+        paper[:] = mat.get("paper_bgr", cfg.mat_bgr or (215, 205, 195))
+        if cfg.floor_texture_noise > 0:
+            paper += rng.normal(0, cfg.floor_texture_noise / 3, img.shape[:2] + (1,)).astype(np.float32)
+        board = paper * (1 - line_a) + np.array(mat.get("line_bgr", cfg.line_bgr), np.float32) * line_a
+        board = board * (1 - start_a) + np.array(mat.get("start_bgr", (170, 60, 40)), np.float32) * start_a
+        r0, c0 = int(round(margin / mpp)), int(round(margin / mpp))
+        tex[r0:r0 + img.shape[0], c0:c0 + img.shape[1]] = board
+        tex8 = np.clip(tex, 0, 255).astype(np.uint8)
+        widths = _edge_distances(layers[:, :, 0] > 0.5, center, heading, (bx0, by1), mpp)
+        rect = (bx0, by1 - bh, bx0 + bw, by1)
+        return cls(center, heading, s, length, float(widths.min()), tex8, (float(x0), float(y1)), mpp,
+                   half_widths=widths, vehicle=vehicle, mat_rect=rect)
+
+    def lane_limit(self, idx: int, offset: float) -> float:
+        """How far from the centerline the lane edge is, on the side of ``offset`` (left +)."""
+        if self.half_widths is None:
+            return self.half_width_m
+        return float(self.half_widths[idx, 0 if offset >= 0 else 1])
 
     def nearest(self, x: float, y: float) -> tuple[int, float]:
         """Index of the nearest centerline point and the signed offset (left +), meters."""
@@ -135,3 +211,22 @@ class Track:
 
     def start_pose(self) -> tuple[float, float, float]:
         return float(self.center[0, 0]), float(self.center[0, 1]), float(self.heading[0])
+
+
+def _edge_distances(solid: npt.NDArray[np.bool_], center: FloatArray, heading: FloatArray,
+                    origin: tuple[float, float], mpp: float, max_m: float = 0.15) -> FloatArray:
+    """Distance from each centerline point to the first solid line left and right of it."""
+    steps = np.arange(1, int(max_m / mpp) + 1) * mpp
+    normal = np.stack([-np.sin(heading), np.cos(heading)], axis=1)
+    out = np.full((len(center), 2), max_m)
+    for k, side in enumerate((1.0, -1.0)):
+        p = center[:, None, :] + side * steps[None, :, None] * normal[:, None, :]
+        col = np.round((p[..., 0] - origin[0]) / mpp - 0.5).astype(int)
+        row = np.round((origin[1] - p[..., 1]) / mpp - 0.5).astype(int)
+        inside = (row >= 0) & (row < solid.shape[0]) & (col >= 0) & (col < solid.shape[1])
+        hit = np.zeros(p.shape[:2], bool)
+        hit[inside] = solid[row[inside], col[inside]]
+        first = np.argmax(hit, axis=1)
+        found = hit[np.arange(len(center)), first]
+        out[found, k] = steps[first[found]]
+    return out
