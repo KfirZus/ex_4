@@ -89,7 +89,7 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
                     writer_raw.write(frame.image)
                     extra = [f"lap {world.score.laps}  t {world.time_s:5.1f}s",
                              f"slope {out.debug.get('slope', 0.0):+.2f}"]
-                    writer_ovl.write(draw_overlay(frame.image, out.geometry, command, extra))
+                    writer_ovl.write(draw_overlay(frame.image, out.geometry, command, extra, debug=out.debug))
                     csv_out.writerow([f"{world.time_s:.3f}", frame.index,
                                       f"{command.steering:.1f}", f"{command.speed:.1f}"])
             if writer_top is not None and top is not None:

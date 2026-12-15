@@ -17,14 +17,16 @@ from rc_autodrive.control.loop import ControlLoop
 from rc_autodrive.control.pilot import Pilot
 from rc_autodrive.control.race import RaceState
 from rc_autodrive.hal import create_backend
+from rc_autodrive.manual_drive import KeyHold, ManualDriver
 from rc_autodrive.models import STEERING_STRAIGHT, DriveCommand, Mode
 from rc_autodrive.safety import CommandSender, TripReason, Watchdog
 from rc_autodrive.telemetry.recorder import CsvRecorder
 
 log = logging.getLogger(__name__)
 
-KEY_GUIDE = "G start | X stop | M auto/manual | 1/2 straight -/+ | 3/4 turn -/+ | WASDC SPACE manual | P shot | Q quit"
-MANUAL_STEER_STEP = 5.0  # steering units per key press in manual mode
+KEY_GUIDE = ("G start | X stop | M auto/manual | 1/2 straight -/+ | 3/4 turn -/+ | "
+             "manual: hold W drive, S/SPACE brake, A/D steer | P shot | Q quit")
+WINDOW_TITLE = "RC Auto-Driver"
 
 # The same physical keys on the Hebrew keyboard layout, so the controls work
 # without switching the layout to English first (Alt+Shift).
@@ -92,6 +94,7 @@ class App:
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)
+        self.manual_driver = ManualDriver(KeyHold(WINDOW_TITLE))
 
     def _on_trip(self, reason: TripReason) -> None:
         self.race.set_mode(Mode.STOPPED)
@@ -106,10 +109,20 @@ class App:
 
     def emergency_stop(self) -> None:
         self.watchdog.trip(TripReason.EMERGENCY_STOP)
+        self.manual_driver.reset()
+
+    def tick_manual(self) -> None:
+        """Manual mode: turn the held W/A/S/D keys into the manual command (call often)."""
+        race = self.race.snapshot()
+        if race.mode is not Mode.MANUAL:
+            return
+        cmd = self.manual_driver.update(self.loop.manual, race.straight_speed)
+        self.loop.set_manual(cmd)
 
     def toggle_manual(self) -> Mode:
         """M key: switch auto/manual, or start/stop free manual driving."""
         mode = self.race.toggle_manual()
+        self.manual_driver.reset()
         if mode is Mode.MANUAL:
             self.loop.set_manual(DriveCommand.neutral())  # never inherit an old speed
             if not self.watchdog.armed:
@@ -123,7 +136,6 @@ class App:
     def handle_key(self, key: int) -> bool:
         """Apply one key press. Returns False when the operator wants to quit."""
         ch = key_to_char(key)
-        manual = self.loop.manual
         if key == 27 or ch == "q":
             return False
         if ch == "g":
@@ -136,16 +148,12 @@ class App:
             self.race.adjust_straight(-1 if ch == "1" else 1)
         elif ch in ("3", "4"):
             self.race.adjust_turn(-1 if ch == "3" else 1)
-        elif ch == "a":
-            self.loop.set_manual(DriveCommand(manual.steering - MANUAL_STEER_STEP, manual.speed))
-        elif ch == "d":
-            self.loop.set_manual(DriveCommand(manual.steering + MANUAL_STEER_STEP, manual.speed))
+        elif ch in ("w", "a", "s", "d", " "):
+            # Game controls, held: W drive, S / SPACE brake (no reverse), A / D steer.
+            self.manual_driver.keys.press(ch)
+            self.tick_manual()
         elif ch == "c":
-            self.loop.set_manual(DriveCommand(STEERING_STRAIGHT, manual.speed))
-        elif ch == "w":
-            self.loop.set_manual(DriveCommand(manual.steering, self.race.snapshot().turn_speed))
-        elif ch in ("s", " "):  # no reverse in this project: S also stops the throttle
-            self.loop.set_manual(DriveCommand(manual.steering, 0.0))
+            self.loop.set_manual(DriveCommand(STEERING_STRAIGHT, self.loop.manual.speed))
         elif ch == "p":
             self._screenshot()
         return True
@@ -208,6 +216,7 @@ class App:
                 key = cv2.waitKey(15)
                 if key != -1 and not self.handle_key(key):
                     break
+                self.tick_manual()
         except KeyboardInterrupt:
             log.info("ctrl+c received")
         finally:
@@ -232,20 +241,27 @@ class App:
         lines = [
             f"{race.mode.value}  {timer}  straight {race.straight_speed}% turn {race.turn_speed}%",
             f"slope {slope:+.2f}  age {status.frame_age_ms:3.0f}ms  proc {status.proc_ms:4.1f}ms"
-            + ("" if status.pilot and status.pilot.line_found else "  NO LINE"),
+            + ("" if status.pilot and status.pilot.line_found
+               else "  GUARDRAIL" if status.pilot and status.pilot.debug.get("edge") else "  NO LINE"),
         ]
         power = status.pilot.debug.get("power") if status.pilot else None
         if power is not None:
             self._power = power
-        lines.append(battery_text(getattr(self, "_power", None),
-                                  self.cfg.pilot.battery_power_empty, self.cfg.pilot.battery_power_full))
+        if self.cfg.backend.value == "sim":
+            # The sim car has no battery: it always behaves like the car model, so the
+            # meter would sit at a fixed ~20 % (power x1.0, the tired-battery calibration).
+            lines.append("battery: n/a in the simulator")
+        else:
+            lines.append(battery_text(getattr(self, "_power", None),
+                                      self.cfg.pilot.battery_power_empty, self.cfg.pilot.battery_power_full))
         for source in (self.camera, self.drive):
             status_lines = getattr(source, "status_lines", None)
             if callable(status_lines):
                 lines += status_lines()
         if self.watchdog.tripped:
             lines.append(f"STOPPED: {self.watchdog.tripped.value}")
-        img = draw_overlay(status.frame.image, geo, status.command, lines)
+        img = draw_overlay(status.frame.image, geo, status.command, lines,
+                           debug=status.pilot.debug if status.pilot else None)
         cv2.putText(img, KEY_GUIDE, (8, img.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                     (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.imshow("RC Auto-Driver", img)
+        cv2.imshow(WINDOW_TITLE, img)

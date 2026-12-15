@@ -89,7 +89,9 @@ def test_manual_before_race_moves_car(tmp_path: Path) -> None:
         assert app.race.snapshot().mode is Mode.MANUAL
         app.handle_key(ord("w"))
         app.handle_key(ord("d"))
-        time.sleep(0.3)
+        for _ in range(20):                               # the window loop ticks the held keys
+            app.tick_manual()
+            time.sleep(0.015)
         sent = app.sender.current()
         assert sent.speed > 0 and sent.steering > 50
         assert app.watchdog.tripped is None               # no race timer, no trip
@@ -109,7 +111,9 @@ def test_manual_after_emergency_stop(tmp_path: Path) -> None:
         assert app.race.snapshot().mode is Mode.STOPPED
         app.handle_key(ord("m"))
         app.handle_key(ord("w"))
-        time.sleep(0.3)
+        for _ in range(20):
+            app.tick_manual()
+            time.sleep(0.015)
         assert app.sender.current().speed > 0
     finally:
         app._shutdown()  # noqa: SLF001

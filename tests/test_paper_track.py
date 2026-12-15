@@ -69,9 +69,9 @@ def test_pursuit_drives_the_hairpin_track() -> None:
 
 
 def test_measured_car_and_delay_stay_in_the_lane() -> None:
-    """The profile as measured on the real car: slow, 0.33 s delay."""
+    """The profile as measured on the real car: 0.33 s delay, ~0.7 m/s top speed (tape, 2026-12-14)."""
     cfg = load_config(str(PAPER))
-    assert cfg.pilot.latency_s >= 0.3 and cfg.car.max_speed_mps < 0.3
+    assert cfg.pilot.latency_s >= 0.3 and 0.5 < cfg.car.max_speed_mps < 0.9
     cfg = replace(cfg, sim=replace(cfg.sim, track="paper_s"))
     result = run(cfg, duration_s=45.0, stop_on_exit=True)
     assert result.score.time_s >= 44.9
@@ -87,7 +87,11 @@ def test_tight_bend_is_not_cut_when_the_steering_model_is_right() -> None:
     real_deg = 41.0                                       # measured lock, ~19 /m
 
     def worst(model_deg: float) -> float:
-        c = replace(cfg, car=replace(cfg.car, max_steer_deg=model_deg),
+        # At the pace of that run (~0.05 m/s: the tired battery, 35/30 on 0.15 m/s linear).
+        # At today's 47/37 on the measured speed curve both models stay in the lane, but
+        # 35 deg cuts 2.8 cm and 22 deg 2.0 cm: retune max_steer_deg at race speed.
+        c = replace(cfg, car=replace(cfg.car, max_steer_deg=model_deg, max_speed_mps=0.15, speed_curve=()),
+                    race=replace(cfg.race, straight_speed=35, turn_speed=30),
                     sim=replace(cfg.sim, track="tight_r09_90", real_steer_factor=real_deg / model_deg))
         result = run(c, duration_s=30.0, stop_on_exit=True)   # 0.5 m straight, the bend, and on
         assert result.score.time_s >= 29.9                     # never left the lane
@@ -553,10 +557,13 @@ def test_white_1_is_the_real_board() -> None:
 
 
 def test_white_1_drives_the_sim_car_with_the_real_car_spec() -> None:
-    """vehicle/real_car.yaml: the spec's 3 km/h is the sim car's top speed; what the
-    spec leaves out (wheelbase, steering lock) stays as measured in the profile."""
+    """vehicle/real_car.yaml: with sim.car_speed spec, the spec's 3 km/h is the sim car's
+    top speed; by default (measured) it is the real car's measured car.max_speed_mps.
+    What the spec leaves out (wheelbase, steering lock) stays as measured in the profile."""
     cfg = load_config(str(PAPER))
     world = SimWorld(replace(cfg, sim=replace(cfg.sim, track="white_1")))
+    assert world.car.cfg.max_speed_mps == pytest.approx(cfg.car.max_speed_mps)
+    world = SimWorld(replace(cfg, sim=replace(cfg.sim, track="white_1", car_speed="spec")))
     assert world.vehicle is not None
     assert world.car.cfg.max_speed_mps == pytest.approx(3 / 3.6)
     assert world.car.cfg.wheelbase_m == cfg.car.wheelbase_m
@@ -569,12 +576,11 @@ def test_pilot_drives_white_1_at_the_measured_speed() -> None:
     the spec's 3 km/h), the pilot follows the board's own dashes through the first
     corner and the S without leaving the lane."""
     cfg = load_config(str(PAPER))
-    factor = cfg.car.max_speed_mps / (3 / 3.6)
-    cfg = replace(cfg, sim=replace(cfg.sim, track="white_1", real_speed_factor=factor))
+    cfg = replace(cfg, sim=replace(cfg.sim, track="white_1", car_speed="measured"))
     result = run(cfg, duration_s=30.0, stop_on_exit=True)
     assert result.score.out_of_lane_s == 0.0
-    assert result.score.max_offset_m < 0.03
-    assert result.score.mean_speed_mps > 0.03
+    assert result.score.max_offset_m < 0.04          # lane: ~5 cm to each side line; 0.70 m/s top speed
+    assert result.score.mean_speed_mps > 0.15        # >= 3 laps a minute on the 3.2 m board
 
 
 def test_overhead_video_of_a_sim_run(tmp_path: Path) -> None:
@@ -592,3 +598,20 @@ def test_overhead_video_of_a_sim_run(tmp_path: Path) -> None:
     run(replace(cfg, sim=replace(cfg.sim, track="paper_s")), duration_s=0.5, video_dir=tmp_path)
     cap = cv2.VideoCapture(str(tmp_path / "top.mp4"))
     assert cap.isOpened() and int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) > 5
+
+
+def test_edge_path_is_inside_the_side_line() -> None:
+    """FR-12 guardrail: with the center line lost, the path runs edge_offset_m from
+    the side line, on the car's side of it (a left line -> path to its right)."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+
+    cfg = load_config(str(PAPER))
+    pilot = LanePilot(replace(cfg.pilot, edge_fallback=True, edge_offset_m=0.05), cfg.camera, cfg.car)
+    fwd = np.linspace(0.03, 0.20, 40)
+    for side_line, want in ((0.08, 0.03), (-0.07, -0.02)):
+        line = np.stack([fwd, np.full_like(fwd, side_line)], axis=1)
+        pilot._detector.edge_lines = lambda _max, line=line: [line]   # noqa: SLF001
+        found = pilot._edge_path()                                     # noqa: SLF001
+        assert found is not None
+        path = found[1]
+        assert np.allclose(path[:, 1], want, atol=0.002)

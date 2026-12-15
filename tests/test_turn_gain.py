@@ -44,7 +44,10 @@ def test_charged_battery_car_stays_in_the_lane() -> None:
     """2026-12-12: after a charge the same throttle drove ~4x faster; the pilot swung
     lock to lock and left the mat in 2 s. With the governor it slows itself down."""
     cfg = load_config(str(PAPER))
-    cfg = replace(cfg, sim=replace(cfg.sim, track="paper_s", real_speed_factor=4.0))
+    # As then: the pilot's model 4x too slow (now: calibrated on a tired battery at a
+    # quarter of the measured top speed); the sim car drives at the real top speed.
+    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=cfg.car.max_speed_mps / 4.0),
+                  sim=replace(cfg.sim, track="paper_s", real_speed_factor=4.0))
     result = run(cfg, duration_s=30.0, stop_on_exit=True)
     assert result.score.time_s >= 29.9
     off = replace(cfg, pilot=replace(cfg.pilot, turn_gain_ok=0.0),       # as then: no governor

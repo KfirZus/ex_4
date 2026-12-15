@@ -83,7 +83,8 @@ almost never applies.
 
 Keys (click the video window first): **G** start race, **X** emergency stop,
 **M** auto / manual, **1/2** straight speed -/+, **3/4** turn speed -/+,
-**W A S D C SPACE** manual driving, **P** screenshot, **Q / ESC** quit.
+manual driving like a game: hold **W** to drive (at the straight speed), **S** or **SPACE** to brake
+(no reverse), hold **A / D** to steer (lets go back to straight), **C** straight; **P** screenshot, **Q / ESC** quit.
 **M** before **G** (or after a stop) starts free manual driving with no race
 timer; **M** again stands the car still. Keys also work on the Hebrew layout.
 

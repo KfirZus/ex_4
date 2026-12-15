@@ -12,6 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
 
 
@@ -108,6 +109,19 @@ class CarConfig:
     max_speed_mps: float = 1.6
     accel_mps2: float = 3.0
     steer_rate_dps: float = 400.0
+    # Measured floor speed at some throttle %: ((pct, m/s), ...). Empty = speed grows
+    # linearly to max_speed_mps. The curve's shape is scaled so 100 % = max_speed_mps.
+    speed_curve: tuple[tuple[float, float], ...] = ()
+
+    def speed_mps(self, throttle_pct: float) -> float:
+        """Floor speed at this throttle % (pilot model and sim car alike)."""
+        pct = max(0.0, min(100.0, throttle_pct))
+        if not self.speed_curve:
+            return self.max_speed_mps * pct / 100.0
+        xs = [0.0] + [float(p) for p, _ in self.speed_curve]
+        ys = [0.0] + [float(v) for _, v in self.speed_curve]
+        top = float(np.interp(100.0, xs, ys))
+        return self.max_speed_mps * float(np.interp(pct, xs, ys)) / max(top, 1e-9)
 
 
 @dataclass(frozen=True)
@@ -168,6 +182,8 @@ class PilotConfig:
     curv_straight: float = 1.0       # 1/m: path curvature below this = straight
     curv_sharp: float = 4.0          # 1/m: above this = sharp turn (turn speed)
     pursuit_smoothing: float = 0.0   # 0..0.9: share of the previous steering kept each frame
+    edge_fallback: bool = False      # center line lost: follow the solid side line, edge_offset_m inside it (FR-12)
+    edge_offset_m: float = 0.05      # ...center line to a side line, on the floor
     lane_offset_m: float = 0.0       # pursuit: drive this far right of the center line (- = left). SRS 2.2: 0, on it
     bend_outer_m: float = 0.0        # in a sharp bend drive this far to its OUTSIDE of the line (0 = off)
     bend_outer_from: float = 5.0     # 1/m: the seen line bends this tightly -> start moving out...
@@ -197,6 +213,9 @@ class SimConfig:
     supersample: int = 2
     video_delay_s: float = 0.08
     command_delay_s: float = 0.04
+    # Top speed of a track's spec car (vehicle/*.yaml): "measured" = car.max_speed_mps, as measured
+    # on the real car, so speeds tuned in the sim carry over; "spec" = the spec's advertised top speed.
+    car_speed: str = "measured"
     real_speed_factor: float = 1.0  # sim car speed / the pilot's speed model: stress test a wrong calibration
     real_steer_factor: float = 1.0  # sim car wheel angle / the pilot's model (same, for the steering lock)
     blur_px: float = 0.8
@@ -239,6 +258,8 @@ def _section(cls: type, raw: Any, name: str) -> Any:
                 "line_bgr", "boundary_bgr", "wall_bgr", "mat_bgr"):
         if key in values:
             values[key] = tuple(values[key])
+    if "speed_curve" in values:
+        values["speed_curve"] = tuple(tuple(float(v) for v in pair) for pair in values["speed_curve"])
     return cls(**values)
 
 
@@ -281,6 +302,12 @@ def validate(cfg: AppConfig) -> None:
         raise ConfigError("camera: need -30 <= pitch_deg < 89 and height_m > 0")
     if not 0.0 <= cfg.pilot.near_roi[0] < cfg.pilot.near_roi[1] <= 1.0:
         raise ConfigError("pilot.near_roi must be (top, bottom) fractions, top < bottom")
+    curve = cfg.car.speed_curve
+    if curve and (any(len(c) != 2 or c[1] < 0 for c in curve)
+                  or any(b[0] <= a[0] for a, b in zip(curve, curve[1:])) or not 0 < curve[0][0] <= 100):
+        raise ConfigError("car.speed_curve must be [[pct, m/s], ...] with pct rising, 0 < pct <= 100")
+    if cfg.sim.car_speed not in ("measured", "spec"):
+        raise ConfigError("sim.car_speed must be 'measured' or 'spec'")
     if cfg.sim.supersample < 1:
         raise ConfigError("sim.supersample must be >= 1")
     if r.turn_speed > r.straight_speed:

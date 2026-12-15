@@ -19,6 +19,7 @@ image slope cannot be trusted as a turn signal; on the floor it can.
 from __future__ import annotations
 
 import collections
+import dataclasses
 import math
 import time
 
@@ -29,7 +30,7 @@ from rc_autodrive.control.pilot import PilotOutput
 from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.control.turn_gain import TurnGain
 from rc_autodrive.models import STEERING_STRAIGHT, DriveCommand, Frame
-from rc_autodrive.perception.lane import CenterLineDetector, LaneGeometry, to_ground
+from rc_autodrive.perception.lane import CenterLineDetector, LaneGeometry, to_ground, to_image
 
 RECOVER_FRAMES = 3   # frames in a row that bring a lost line back
 BEND_YIELD = 0.6     # pursuit turning the other way at this x the tightest turn overrides an early turn-in
@@ -95,8 +96,8 @@ class LanePilot:
         self._steady_since: float | None = None
 
     def _speed_mps(self, throttle_pct: float) -> float:
-        """Speed model: max_speed_mps (calibrate it, see rc_autodrive.calibrate) x throttle %."""
-        return self._car.max_speed_mps * max(0.0, throttle_pct) / 100.0
+        """Speed model: car.speed_curve / max_speed_mps (measured on the car) at this throttle %."""
+        return self._car.speed_mps(throttle_pct)
 
     def lookahead_m(self) -> float:
         """FR-47: distance covered during the latency, plus a safety margin."""
@@ -188,6 +189,9 @@ class LanePilot:
                 self._lost_turn = self._turn_when_lost()
             self._lost_frames += 1
             self._prev_err = None
+            guided = self._edge_guided(geo, race, now)
+            if guided is not None:
+                return guided
             stop_s = cfg.lost_stop_s
             if self._lost_turn:
                 # Lost in a turn (real runs 2026-12-13: nearly every loss came at
@@ -230,11 +234,64 @@ class LanePilot:
         cmd = DriveCommand(self._steering, self._speed)
         return PilotOutput(cmd, True, {"slope": geo.slope, "error": err}, geo)
 
-    def _pursuit(self, geo: LaneGeometry, race: RaceSnapshot) -> PilotOutput | None:
-        """Pure pursuit on the floor-projected line. None = too few usable points."""
+    def _edge_guided(self, geo: LaneGeometry, race: RaceSnapshot, now: float) -> PilotOutput | None:
+        """FR-12: center line lost, a solid side line in view -> pursue a path beside it.
+
+        The path is the side line moved ``edge_offset_m`` toward the car (the
+        lane's middle is on the car's side of its own edge line), at turn
+        speed. The stop timer does not run while a side line guides the car;
+        the center line still needs RECOVER_FRAMES frames in a row to take over.
+        """
+        cfg = self._cfg
+        if not cfg.edge_fallback or cfg.steering_law != "pursuit":
+            return None
+        found = self._edge_path()
+        if found is None:
+            return None
+        edge, path = found
+        slow = dataclasses.replace(race, straight_speed=race.turn_speed)
+        out = self._pursuit(geo, slow, ground=path)
+        if out is None:
+            return None
+        self._last_seen = now
+        cam, w, h = self._detector_cam, geo.width, geo.height
+        debug = dict(out.debug, edge=True,                       # for the overlay (GUARDRAIL)
+                     guard_edge_px=to_image(edge, cam, w, h), guard_path_px=to_image(path, cam, w, h))
+        return PilotOutput(out.command, False, debug, geo)
+
+    def _edge_path(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """The nearest side line and the lane middle beside it, as floor points (forward, left)."""
+        cfg = self._cfg
+        best: tuple[float, np.ndarray, np.ndarray] | None = None
+        for g in self._detector.edge_lines(cfg.pursuit_max_fit_m):
+            mean = g.mean(axis=0)
+            c = g - mean
+            _, _, vt = np.linalg.svd(c, full_matrices=False)
+            a, b = c @ vt[0], c @ vt[1]
+            coef = np.polyfit(a, b, 2)
+            aa = np.linspace(float(a.min()), float(a.max()), 30)
+            bb = np.polyval(coef, aa)
+            pts = mean + np.outer(aa, vt[0]) + np.outer(bb, vt[1])          # smoothed line
+            tan = np.outer(np.ones_like(aa), vt[0]) + np.outer(np.polyval(np.polyder(coef), aa), vt[1])
+            tan /= np.linalg.norm(tan, axis=1, keepdims=True)
+            normal = np.stack([-tan[:, 1], tan[:, 0]], axis=1)
+            i = int(np.argmin(np.hypot(pts[:, 0], pts[:, 1])))
+            side = float(np.sign(np.dot(-pts[i], normal[i])))               # the car's side of it
+            if side == 0.0:
+                continue
+            center = pts + side * cfg.edge_offset_m * normal
+            center = center[center[:, 0] > 0.0]
+            dist = float(np.hypot(*pts[i]))
+            if len(center) >= 6 and (best is None or dist < best[0]):
+                best = (dist, pts, center)
+        return None if best is None else (best[1], best[2])
+
+    def _pursuit(self, geo: LaneGeometry, race: RaceSnapshot,
+                 ground: np.ndarray | None = None) -> PilotOutput | None:
+        """Pure pursuit on the floor-projected line (or on ``ground`` points). None = too few usable points."""
         cfg, car = self._cfg, self._car
-        h_img = geo.height
-        ground = to_ground(geo.points, self._detector_cam, geo.width, h_img)
+        if ground is None:
+            ground = to_ground(geo.points, self._detector_cam, geo.width, geo.height)
         if len(ground):
             ground = ground[ground[:, 0] <= cfg.pursuit_max_fit_m]
         if len(ground) < max(4, cfg.min_points // 2):    # the detector already proved it is the line

@@ -55,10 +55,14 @@ safety:
 
 race:
   duration_s: 0                  # SRS FR-26/27: 60 for a race; 0 = no time limit (test drives, 2026-12-13)
-  straight_speed: 35             # % of throttle range; keys 1/2. Real car 2026-12-10: at 60 % it turned
+  straight_speed: 47             # 2026-12-14, measured speed curve (car.speed_curve): sim white_1 18.6 s laps
+                                 # (3.2 a minute), in the lane also with the car 15 % faster or slower and with
+                                 # the center line erased in a bend. 50/38 does 17.3 s but leaves the lane if the
+                                 # car is 15 % faster; 45/35 is safe but 22 s a lap. 47 % = 0.29 m/s, 37 % = 0.15
+                                 # % of throttle range; keys 1/2. Real car 2026-12-10: at 60 % it turned
                                  # 50-120 deg/s (35 %: ~20) and overshot every correction; the throttle is far
                                  # from linear and the speed model only knows 35 %. Raise it step by step
-  turn_speed: 30                 # %; keys 3/4; never above straight_speed (FR-23). 25 crawled on the pink mat
+  turn_speed: 37                 # %; keys 3/4; never above straight_speed (FR-23). 25 crawled on the pink mat
                                  # (2026-12-13, run 031514: 4 s at full lock to get half-way round a hairpin)
                                  # NOTE: speeds.json (keys 1-4, last saved) overrides these two at start
   speed_step: 1                  # % per key press (was 5: too coarse to tune, 2026-12-13)
@@ -101,7 +105,12 @@ car:
                                  # makes the pilot over-steer and cut inside, an over-estimate makes it
                                  # take back its own turn (sim, tracks/tight_r09_*: 22 -> 3.7 cm inside,
                                  # 35 -> 1.5 cm; 35 on a car that is really 22 still stays in the lane)
-  max_speed_mps: 0.15            # at 100 % (measured 0.05 m/s at 35 %; assumes speed ~ throttle byte)
+  max_speed_mps: 0.76            # at 100 %. MEASURED 2026-12-14, charged battery, tape measure, 2.5 s runs
+                                 # (calibrate drive --throttle N --bytes 0x80): 35 % 0.26 m, 60 % 0.98 m,
+                                 # 100 % 1.59 m. Less ~0.3 s delay and spin-up (accel 2 m/s^2) that gives the
+                                 # speeds below, +-10 % (coasting after the stop adds a little). Spec: 0.83.
+  speed_curve: [[35, 0.12], [60, 0.46], [100, 0.76]]   # far from linear: 35 % is 1/6 of the top speed.
+                                 # Below 35 % unmeasured (straight line to 0): the car may not move at all there
   accel_mps2: 2.0                # tiny coreless motor: gentler than a hobby car
   steer_rate_dps: 400.0          # how fast the steering servo turns
 
@@ -180,6 +189,9 @@ pilot:
                                  # with max_steer_deg: the gain is relative to the model. 0 = off
   turn_gain_min_scale: 0.35      # never below 35 % of the commanded speed
   turn_gain_min_speed: 20        # ...nor below 20 % throttle: with turn_speed 25 the cut alone could reach 9 %
+  edge_fallback: true            # center line lost: follow a solid side line, edge_offset_m inside it (FR-12).
+                                 # Sim: 45/30 left the lane for 1.5 s without it, 0 s with it
+  edge_offset_m: 0.051           # white_1: center line to each side line, median 5.1 cm (tracks/white_1/track_spec.md)
   pursuit_smoothing: 0.3          # keep 30 % of the last steering: halves the frame-to-frame jumps
   lane_offset_m: 0.0             # 0 = drive on the dashed center line (SRS 2.2). ~0.024 = middle of the
                                  # right lane; tighter right turns, so only if the car makes them
@@ -205,6 +217,8 @@ sim:
   supersample: 2                 # render bigger then shrink: smoother far lines
   video_delay_s: 0.25            # WiFi video delay (SIM-8); with command_delay = the 0.33 s measured on the car
   command_delay_s: 0.08          # WiFi command delay + steering response (SIM-8)
+  car_speed: measured            # sim car top speed: measured = car.max_speed_mps (like the real car, so
+                                 # speeds tuned here carry over); spec = vehicle/real_car.yaml's 3 km/h
   real_speed_factor: 1.0         # sim car / the pilot's model: < 1 = the car is slower than calibrated
   real_steer_factor: 1.0         # same for the steering lock (stress tests of a wrong calibration)
   blur_px: 0.8                   # image effects like the real stream (SIM-9)

@@ -51,6 +51,11 @@ class SimWorld:
         # the pilot keeps its own (measured) model, cfg.car (see sim.vehicle).
         self.vehicle = load_vehicle(self.track.vehicle) if self.track.vehicle else None
         base = self.vehicle.sim_car(cfg.car) if self.vehicle else cfg.car
+        if cfg.sim.car_speed == "measured":
+            # The spec's 3 km/h is ~6x what the real car does (0.05 m/s at 35 %),
+            # so throttle % tuned on a spec-speed sim car were far too low for the
+            # real car. Drive the sim car as fast as measured, like the real one.
+            base = replace(base, max_speed_mps=cfg.car.max_speed_mps)
         car_cfg = replace(base, max_speed_mps=base.max_speed_mps * cfg.sim.real_speed_factor,
                           max_steer_deg=base.max_steer_deg * cfg.sim.real_steer_factor)
         self.car = BicycleCar(car_cfg, x, y, yaw)

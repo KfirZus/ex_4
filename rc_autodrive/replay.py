@@ -78,10 +78,10 @@ def main(argv: list[str] | None = None) -> int:
             image = cv2.resize(raw, (w, h), interpolation=cv2.INTER_AREA)  # like the car stream (FR-2)
             out = pilot.decide(Frame(image, index, t), race, now=t)
             found += out.line_found
-            status = "line" if out.line_found else "NO LINE"
+            status = "line" if out.line_found else ("GUARDRAIL" if out.debug.get("edge") else "NO LINE")
             view = draw_overlay(image, out.geometry, out.command,
                                 [f"frame {index}/{total}  t {t:5.1f}s  {status}",
-                                 "SPACE pause  . step  Q quit"])
+                                 "SPACE pause  . step  Q quit"], debug=out.debug)
             if writer is not None and csv_out is not None:
                 writer.write(view)
                 csv_out.writerow([f"{t:.3f}", index, int(out.line_found),

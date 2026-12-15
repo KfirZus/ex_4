@@ -76,6 +76,20 @@ def to_ground(points: npt.NDArray[np.float64], cam: CameraConfig, width: int,
     return np.stack([fwd, left], axis=1)
 
 
+def to_image(ground: npt.NDArray[np.float64], cam: CameraConfig, width: int,
+             height: int) -> npt.NDArray[np.float64]:
+    """Floor points (forward_m, left_m) -> image points (x, y): the inverse of ``to_ground``."""
+    if len(ground) == 0:
+        return np.empty((0, 2))
+    f = (width / 2) / math.tan(math.radians(cam.hfov_deg) / 2)
+    p = math.radians(cam.pitch_deg)
+    fwd, left = ground[:, 0], ground[:, 1]
+    a = cam.height_m * math.sin(p) + fwd * math.cos(p)
+    b = cam.height_m * math.cos(p) - fwd * math.sin(p)
+    ok = a > 1e-6
+    return np.stack([width / 2 - f * left[ok] / a[ok], height / 2 + f * b[ok] / a[ok]], axis=1)
+
+
 class CenterLineDetector:
     def __init__(self, cfg: PilotConfig, cam: CameraConfig) -> None:
         self._cfg = cfg
@@ -305,6 +319,45 @@ class CenterLineDetector:
                 self._long[k] = float(proj.max() - proj.min()) > self._cfg.max_dash_m
                 if sv[0] > 2.0 * sv[1]:    # clearly elongated: its long axis is the line's direction
                     self._axis[k] = vt[0]
+
+    def edge_lines(self, max_fwd_m: float, min_len_m: float = 0.04,
+                   max_width_m: float = 0.012) -> list[npt.NDArray[np.float64]]:
+        """The solid side lines of the last ``detect`` call, as floor points (forward_m, left_m).
+
+        These are the long blobs that ``require_dashes`` refuses as the center
+        line. Kept only when thin (a marker line, not the dark floor beside the
+        board, which also passes the threshold) and long enough on the floor.
+        Each array is ordered along the line, nearest end first.
+        """
+        if self._labels is None:
+            return []
+        h, w = self._labels.shape
+        out: list[npt.NDArray[np.float64]] = []
+        for k in np.flatnonzero(self._long):
+            ys, xs = np.nonzero(self._labels == k)
+            if len(xs) < 6:
+                continue
+            step = max(1, len(xs) // 400)
+            g = to_ground(np.stack([xs[::step], ys[::step]], axis=1).astype(np.float64), self._cam, w, h)
+            g = g[g[:, 0] <= max_fwd_m] if len(g) else g
+            if len(g) < 6:
+                continue
+            c = g - g.mean(axis=0)
+            _, sv, vt = np.linalg.svd(c, full_matrices=False)
+            along = c @ vt[0]
+            across = c @ vt[1]
+            if float(np.ptp(along)) < min_len_m:
+                continue
+            # A curved line spreads across its chord too: measure the width around a
+            # parabola along the line, not around the straight chord.
+            fit = np.polyval(np.polyfit(along, across, 2), along)
+            if float(np.std(across - fit)) > max_width_m / 2:
+                continue
+            g = g[np.argsort(along)]
+            if np.hypot(*g[-1]) < np.hypot(*g[0]):
+                g = g[::-1]
+            out.append(g)
+        return out
 
     def _on_long_blob(self, x: float, y: int) -> bool:
         if self._labels is None:

@@ -34,7 +34,7 @@ class BicycleCar:
         target_wheel = math.radians(c.max_steer_deg) * (50.0 - command.steering) / 50.0
         max_dw = math.radians(c.steer_rate_dps) * dt
         s.wheel_rad += max(-max_dw, min(max_dw, target_wheel - s.wheel_rad))
-        target_v = c.max_speed_mps * command.speed / 100.0
+        target_v = c.speed_mps(command.speed)
         max_dv = c.accel_mps2 * dt
         s.speed_mps += max(-max_dv, min(max_dv, target_v - s.speed_mps))
         s.x += s.speed_mps * math.cos(s.yaw) * dt

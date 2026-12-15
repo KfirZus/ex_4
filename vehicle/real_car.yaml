@@ -31,7 +31,8 @@ battery: 3.7V 20C 100mAh LiPo
 run_time_min: 15
 
 # What the simulator does with each value (sim/vehicle.py):
-#   used      speed.max_kmh -> the sim car's top speed (max_kmh / 3.6 m/s, computed in code)
+#   used      speed.max_kmh -> the sim car's top speed (max_kmh / 3.6 m/s), only with
+#             sim.car_speed: spec; the default (measured) uses config car.max_speed_mps
 #   used      body.length_cm, body.width_cm -> the car drawn in the overhead video
 #   gap       body.mass_g, body.height_cm: the sim car is kinematic (no mass, no height)
 #   gap       wheelbase_cm, steering.max_angle_deg: null in the spec -> the sim keeps
