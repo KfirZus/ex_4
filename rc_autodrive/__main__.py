@@ -22,7 +22,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headless", action="store_true",
                         help="no window; start the race at once and run for --duration s")
     parser.add_argument("--duration", type=float, default=5.0, help="headless run time, s")
+    parser.add_argument("--step", action="store_true",
+                        help="stop-and-go pilot: look while standing, drive a stretch, stop (same as step.enabled)")
     parser.add_argument("--track", help="simulator track, overrides sim.track (e.g. white_1, paper_hairpin)")
+    parser.add_argument("--web", nargs="?", type=int, const=8000, metavar="PORT",
+                        help="run the one-page web console instead of the OpenCV window "
+                             "(default port 8000, opens the browser)")
+    parser.add_argument("--web-host", default="127.0.0.1",
+                        help="address the web console listens on; 0.0.0.0 lets a phone on the "
+                             "same WiFi drive too (default: this laptop only)")
+    parser.add_argument("--no-browser", action="store_true", help="with --web: do not open a browser")
     args = parser.parse_args(argv)
 
     try:
@@ -33,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     from dataclasses import replace
     if args.backend:
         cfg = replace(cfg, backend=Backend(args.backend))
+    if args.step:
+        cfg = replace(cfg, step=replace(cfg.step, enabled=True))
     if args.track:
         cfg = replace(cfg, sim=replace(cfg.sim, track=args.track))
     setup_logging(cfg.logging.level, cfg.logging.json)
@@ -48,7 +59,12 @@ def main(argv: list[str] | None = None) -> int:
         log.error(str(exc))
         return 2
     try:
-        summary = app.run_headless(args.duration) if args.headless else app.run_window()
+        if args.headless:
+            summary = app.run_headless(args.duration)
+        elif args.web is not None:
+            summary = app.run_web(args.web_host, args.web, open_browser=not args.no_browser)
+        else:
+            summary = app.run_window()
     except ConnectionError as exc:
         log.error("could not connect to the car")
         print(exc, file=sys.stderr)

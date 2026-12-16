@@ -7,6 +7,8 @@ and are not imported anywhere else in the program.
 from __future__ import annotations
 
 import logging
+import os
+import queue
 import socket
 import threading
 import time
@@ -18,7 +20,7 @@ import numpy as np
 from rc_autodrive.config import NetworkConfig, ProtocolConfig, TimingConfig
 from rc_autodrive.hal.base import Camera, DriveOutput
 from rc_autodrive.hal.protocol import PacketBuilder
-from rc_autodrive.models import DriveCommand
+from rc_autodrive.models import DriveCommand, FarStrip
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +81,58 @@ class UdpDriveOutput(DriveOutput):
             self._sock.close()
 
 
+# FFmpeg's RTSP input buffers and reorders frames by default; with these flags it hands
+# each frame on as soon as it is decoded. Set before the capture opens; an
+# OPENCV_FFMPEG_CAPTURE_OPTIONS already in the environment wins.
+LOW_DELAY_OPTIONS = "fflags;nobuffer|flags;low_delay|reorder_queue_size;0"
+
+
+class _VideoRecorder:
+    """Writes the camera's frames to an .mp4 in its own thread.
+
+    Encoding a 1280x720 frame takes ~30 ms on the laptop (2026-12-16). Done in
+    the RTSP reader, it made the reader slower than the car's 25 fps stream:
+    with recording on, the runs read 20.6-23.6 fps (25.0 without), so frames
+    waited in the stream's buffers before the pilot saw them, and packets were
+    lost (smeared frames). Frames are never dropped here unless the queue holds
+    ``max_queue`` (10 s): frame k of the file stays frame k of the run log.
+    """
+
+    max_queue = 250
+
+    def __init__(self, path: Path, fps: float, size: tuple[int, int]) -> None:
+        self._writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), fps, size)
+        self.ok = self._writer.isOpened()
+        self.dropped = 0
+        self._q: queue.Queue[np.ndarray | None] = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="camera-recorder", daemon=True)
+        if self.ok:
+            self._thread.start()
+
+    def put(self, image: np.ndarray) -> None:
+        if self._q.qsize() >= self.max_queue:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 100 == 0:
+                log.warning("camera recording falls behind, frames dropped", extra={"dropped": self.dropped})
+            return
+        self._q.put(image)
+
+    def _run(self) -> None:
+        while True:
+            image = self._q.get()
+            if image is None:
+                break
+            self._writer.write(image)
+        self._writer.release()
+
+    def close(self) -> None:
+        if self.ok:
+            self._q.put(None)
+            self._thread.join(timeout=15.0)
+        else:
+            self._writer.release()
+
+
 class RtspCamera(Camera):
     """Reads the car's RTSP stream in its own thread and keeps only the newest frame.
 
@@ -101,8 +155,10 @@ class RtspCamera(Camera):
         self._thread: threading.Thread | None = None
         self._running = threading.Event()
         self._record_path: Path | None = None
-        self._writer: cv2.VideoWriter | None = None
+        self._writer: _VideoRecorder | None = None
         self._fps = 25.0
+        self._reads = 0                    # frames read since the last rate log
+        self._reads_t = 0.0
 
     def set_recording(self, path: Path) -> None:
         self._record_path = path
@@ -110,6 +166,8 @@ class RtspCamera(Camera):
     def _open(self) -> cv2.VideoCapture | None:
         # Without timeouts a stalled WiFi stream blocks read() for up to ~30 s,
         # which delays the reconnect (seen on the real car: 13 s frozen).
+        if self._net.rtsp_low_delay:
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", LOW_DELAY_OPTIONS)
         params = []
         for name, ms in (("CAP_PROP_OPEN_TIMEOUT_MSEC", 3000), ("CAP_PROP_READ_TIMEOUT_MSEC", 1500)):
             if hasattr(cv2, name):
@@ -160,12 +218,12 @@ class RtspCamera(Camera):
                         "stretched and the floor geometry is wrong. Set processing_size to "
                         f"the stream's shape, e.g. [320, {round(320 * h / w)}]")
         if self._record_path is not None:
-            self._writer = cv2.VideoWriter(str(self._record_path), cv2.VideoWriter.fourcc(*"mp4v"),
-                                           self._fps, (w, h))
-            if self._writer.isOpened():
+            self._writer = _VideoRecorder(self._record_path, self._fps, (w, h))
+            if self._writer.ok:
                 log.info("recording camera", extra={"path": str(self._record_path)})
             else:
                 log.warning("could not record the camera", extra={"path": str(self._record_path)})
+                self._writer.close()
                 self._writer = None
 
     def _reader(self) -> None:
@@ -189,14 +247,28 @@ class RtspCamera(Camera):
                     time.sleep(0.01)
                 continue
             last_ok = time.monotonic()
+            self._count_read(last_ok)
             if first:
                 self._first_frame(image)
                 first = False
             if self._writer is not None:
-                self._writer.write(image)               # raw, full size, for replay
+                self._writer.put(image)                 # raw, full size, for replay (own thread)
+            raw = image
             if (image.shape[1], image.shape[0]) != self._size:
                 image = cv2.resize(image, self._size, interpolation=cv2.INTER_AREA)  # FR-2
-            self.buffer.put(np.asarray(image, dtype=np.uint8))
+            # the whole frame stays along at full size: the pilot reads the far floor from it
+            far = FarStrip(raw, 0, (raw.shape[1], raw.shape[0])) if raw is not image else None
+            self.buffer.put(np.asarray(image, dtype=np.uint8), far)
+
+    def _count_read(self, now: float) -> None:
+        """Log the rate frames are read at every 10 s: below the stream's fps = the reader lags."""
+        if self._reads_t == 0.0:
+            self._reads_t = now
+        self._reads += 1
+        if now - self._reads_t >= 10.0:
+            log.info("rtsp read rate", extra={"fps": round(self._reads / (now - self._reads_t), 1),
+                                              "stream_fps": round(self._fps, 1)})
+            self._reads, self._reads_t = 0, now
 
     def stop(self) -> None:
         self._running.clear()
@@ -206,5 +278,5 @@ class RtspCamera(Camera):
             self._cap.release()
             self._cap = None
         if self._writer is not None:
-            self._writer.release()
+            self._writer.close()
             self._writer = None

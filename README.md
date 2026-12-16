@@ -40,7 +40,20 @@ python -m rc_autodrive.sim.benchmark --config config.paper.yaml --track white_1 
 # Replay a recorded FPV video through the detector and pilot
 # (e.g. the camera.mp4 of a real run, or of a lap driven by hand with M):
 python -m rc_autodrive.replay runs/<time>/camera.mp4
+
+# Web console instead of the OpenCV window (opens http://localhost:8000/)
+python -m rc_autodrive --web                        # simulator
+python -m rc_autodrive --backend udp --web          # real car
+python -m rc_autodrive --web 8080 --web-host 0.0.0.0   # other port; a phone on the same WiFi can open it too
 ```
+
+The web console is one local page (no internet needed): live video with the
+lane overlay, start / STOP / quit, auto and manual (WASD or on-screen buttons,
+released by themselves 0.4 s after the page goes quiet), speed sliders, a
+steering wheel, live metrics, and 20 s charts of steering and throttle, the
+turn rate the pilot expects vs. the one the camera measures, assumed vs.
+estimated speed, and frame freshness. In the simulator it also shows the
+board from above and the true speed and turn rate.
 
 The replay shows, frame by frame, the line the detector found and the
 steering and speed the pilot would send, and saves an overlay video and a CSV
@@ -65,6 +78,35 @@ python -m rc_autodrive.calibrate analyze runs/calib_<time>   # prints the config
 python -m rc_autodrive.calibrate analyze runs/<time>         # rougher numbers from any normal run
 python -m rc_autodrive.calibrate track runs/<time>/camera.mp4 --from 4 --to 48   # curves of a hand-pushed lap
 ```
+
+#### Steering table (`drive --curve`)
+
+The pilot guesses where the car is from `car.steer_curve_left/right` (how
+much the car turns at each wheel value), because the picture is ~0.7 s old.
+If that table is off, the pilot thinks it has turned when it has not. To
+measure it, put the car on open floor (about 1.5 x 1.5 m, not the board),
+laptop on its WiFi, app closed:
+
+```bash
+python -m rc_autodrive.calibrate drive --curve
+python -m rc_autodrive.calibrate analyze runs/calib_<time>
+```
+
+It holds 16 wheel values (5, 10, 14, 20, 28, 40, 65, 100 % each side,
+smallest first, left and right in turn) for 2 s each at race turn speed.
+After each one the car stops and waits: put it back at the start and press
+Enter (`--no-wait` runs straight through, for a big floor; `--move 3` holds
+longer). `analyze` prints the measured turn
+rates and two lines `car.steer_curve_left: [...]` /
+`car.steer_curve_right: [...]` to paste into `config.paper.yaml`. Add
+`--throttle 37` for a different speed. Ctrl+C stops the car.
+
+While driving, the pilot also keeps correcting the table from the camera
+(`pilot.live_curve`). On the real car it saves what it learned every 5 s to
+`runs/learned_steering.json` and loads it at the next start; delete that
+file after changing the table or the car. After a stop the car counts as
+standing until the camera sees the floor move, so the pilot does not assume
+it is already turning while it is only setting off.
 
 `drive` also tries steering bytes past 0x40/0xC0 (down to 0x00, up to 0xFF):
 if those turn tighter, set `protocol.steering_full_left/right` to them and

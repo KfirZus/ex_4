@@ -47,7 +47,11 @@ class BenchResult:
 def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
         stop_on_exit: bool = False) -> BenchResult:
     world = SimWorld(cfg)
-    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    if cfg.step.enabled:
+        from rc_autodrive.control.step_pilot import StepPilot
+        pilot = StepPilot(cfg.pilot, cfg.step, cfg.camera, cfg.car, timed_settle=True)
+    else:
+        pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
     race = RaceSnapshot(Mode.AUTO, duration_s, cfg.race.straight_speed, cfg.race.turn_speed)
     fps, phys = cfg.sim.fps, cfg.sim.physics_hz
     dt = 1.0 / phys
@@ -78,7 +82,7 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
         while world.time_s < duration_s:
             image = world.render()
             in_flight.append((world.time_s + cfg.sim.video_delay_s,
-                              Frame(image, index, world.time_s + cfg.sim.video_delay_s)))
+                              Frame(image, index, world.time_s + cfg.sim.video_delay_s, far=world.render_far())))
             index += 1
             while in_flight and in_flight[0][0] <= world.time_s + 1e-9:
                 _, frame = in_flight.popleft()
@@ -114,10 +118,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--track", action="append", help="track name or .yaml (repeatable)")
     ap.add_argument("--duration", type=float, default=60.0)
+    ap.add_argument("--step", action="store_true", help="drive with the stop-and-go pilot (step.enabled)")
     ap.add_argument("--video", action="store_true",
                     help="save the car camera (original + overlay), an overhead video (top.mp4) and CSV")
     args = ap.parse_args(argv)
     base = load_config(args.config)
+    if args.step:
+        base = replace(base, step=replace(base.step, enabled=True))
     tracks = args.track or [base.sim.track]
     for name in tracks:
         cfg = replace(base, sim=replace(base.sim, track=name))

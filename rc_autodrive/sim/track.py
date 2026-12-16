@@ -187,6 +187,12 @@ class Track:
             paper += rng.normal(0, cfg.floor_texture_noise / 3, img.shape[:2] + (1,)).astype(np.float32)
         board = paper * (1 - line_a) + np.array(mat.get("line_bgr", cfg.line_bgr), np.float32) * line_a
         board = board * (1 - start_a) + np.array(mat.get("start_bgr", (170, 60, 40)), np.float32) * start_a
+        if mat.get("decor"):  # BGRA: things drawn in their own colors (a road sign, shiny tape)
+            dec = cv2.imread(str(folder / mat["decor"]), cv2.IMREAD_UNCHANGED)
+            if dec is None or dec.shape[:2] != img.shape[:2] or dec.shape[2] != 4:
+                raise ValueError(f"{folder / mat['decor']}: needs a BGRA image the size of the mat")
+            dec_a = dec[:, :, 3:].astype(np.float32) / 255.0
+            board = board * (1 - dec_a) + dec[:, :, :3].astype(np.float32) * dec_a
         r0, c0 = int(round(margin / mpp)), int(round(margin / mpp))
         tex[r0:r0 + img.shape[0], c0:c0 + img.shape[1]] = board
         tex8 = np.clip(tex, 0, 255).astype(np.uint8)

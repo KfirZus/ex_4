@@ -42,6 +42,7 @@ class TurnGain:
         self.gain = 1.0
         self.measured = False     # True once enough turning was seen to trust the gain
         self.rate = 0.0           # last measured turn rate, rad/s, left positive
+        self.fresh = False        # True when the last update() measured a rate (web charts)
 
     def reset(self) -> None:
         self._prev = None
@@ -52,6 +53,7 @@ class TurnGain:
 
         ``expected_rate`` None: the frame only becomes the reference for the
         next one (line lost: the car may be spinning off the mat or lifted)."""
+        self.fresh = False
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         h, w = gray.shape[:2]
         band = gray[int(h * BAND[0]):int(h * BAND[1])].astype(np.float32)
@@ -68,6 +70,7 @@ class TurnGain:
         if expected_rate is None or response < MIN_RESPONSE or abs(rate) > MAX_RATE:
             return self.gain
         self.rate = rate
+        self.fresh = True
         self._num = FORGET * self._num + rate * expected_rate
         self._den = FORGET * self._den + expected_rate * expected_rate
         if self._den * dt > MIN_INFO * 0.04:        # enough turning seen (scaled to ~25 fps)

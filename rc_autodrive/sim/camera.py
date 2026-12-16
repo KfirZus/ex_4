@@ -32,14 +32,23 @@ class FpvCamera:
     """
 
     def __init__(self, cam: CameraConfig, sim: SimConfig, size: tuple[int, int],
-                 seed: int = 2) -> None:
+                 seed: int = 2, band: tuple[float, float] | None = None) -> None:
+        """``band`` (top, bottom fractions of the height): render only those rows of
+        the frame (the far band for pilot.far_preview); the output is that strip."""
         self._sim = sim
-        self._out_size = size
         ss = sim.supersample
         w, h = size[0] * ss, size[1] * ss
         self._f_out = (size[0] / 2) / math.tan(math.radians(cam.hfov_deg) / 2)
         f = (w / 2) / math.tan(math.radians(cam.hfov_deg) / 2)
-        u, v = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+        rows = np.arange(h) + 0.5
+        self.row0 = 0
+        if band is not None:
+            self.row0 = int(band[0] * size[1])
+            r1 = int(band[1] * size[1])
+            rows = rows[self.row0 * ss:r1 * ss]
+            size = (size[0], r1 - self.row0)
+        self._out_size = size
+        u, v = np.meshgrid(np.arange(w) + 0.5, rows)
         xc = (u - w / 2) / f   # right
         yc = (v - h / 2) / f   # down
         pitch = math.radians(cam.pitch_deg)
@@ -55,7 +64,7 @@ class FpvCamera:
         dist = np.hypot(self._fwd, self._left)
         fade = np.clip((dist - MAX_VIEW_M * 0.6) / (MAX_VIEW_M * 0.4), 0.0, 1.0)
         self._fade = np.where(hits, fade, 1.0).astype(np.float32)[:, :, None]
-        shade = np.linspace(1.05, 0.85, h, dtype=np.float32)[:, None, None]
+        shade = np.linspace(1.05, 0.85, h, dtype=np.float32)[(rows - 0.5).astype(int)][:, None, None]
         self._wall_term = (np.array(sim.wall_bgr, np.float32) * shade) * self._fade
         self._floor_keep = 1.0 - self._fade
         self._rng = np.random.default_rng(seed)
@@ -64,7 +73,7 @@ class FpvCamera:
         # (the pilot measures its turn rate from that, see control.turn_gain).
         self._room_col = (np.arctan2(r_left, r_fwd) * (ROOM_COLS / (2 * math.pi))).astype(np.float32)
         self._room_row = (v - 0.5).astype(np.float32)
-        self._room = self._make_room(sim, h, seed) * shade
+        self._room = self._make_room(sim, h, seed) * np.linspace(1.05, 0.85, h, dtype=np.float32)[:, None, None]
 
     @staticmethod
     def _make_room(sim: SimConfig, h: int, seed: int) -> npt.NDArray[np.float32]:

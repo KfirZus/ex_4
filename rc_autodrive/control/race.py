@@ -71,7 +71,17 @@ class RaceState:
             self._turn = min(self._straight, max(0, self._turn + steps * self._cfg.speed_step))
             self._save_speeds()
 
-    # -- mode and timer (FR-25..29) ----------------------------------------------
+    def set_speeds(self, straight: int | None = None, turn: int | None = None) -> None:
+        """Set the speeds directly (web sliders). Turn speed never above straight (FR-23)."""
+        with self._lock:
+            if straight is not None:
+                self._straight = min(100, max(0, int(straight)))
+            if turn is not None:
+                self._turn = int(turn)
+            self._turn = min(self._straight, max(0, self._turn))
+            self._save_speeds()
+
+    # -- mode and timer (FR-25..29)----------------------------------------------
     def start_race(self, now: float | None = None) -> None:
         with self._lock:
             self._mode = Mode.AUTO

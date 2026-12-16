@@ -1,0 +1,78 @@
+# Track #4, the pink board (photos 2026-12-15 19:57). Every line comes from the overhead
+# photo, rectified from the board's four corners to 1 mm per pixel: mat.png holds the real
+# lines (B = solid, G = dashes), decor.png the camel road sign in its own colors and the
+# shiny silver tape on parts of the lines (bottom-left), drawn as the car's camera saw shiny
+# tape on 2026-12-13: a dark outline, a middle about as bright as the mat, but gray.
+#
+# [estimated] board size 100 x 70 cm, like board #1 (the photo has the same shape): measure it.
+# [estimated] direction: counter-clockwise seen from above, starting on the bottom straight
+# going right, where the car stands in the photo. Reverse the points if it drives the other way.
+#
+# points: the measured centers of the dashes, in the race direction. Meters, x to the right
+# along the 70 cm side, y up along the 100 cm side, origin = the board's bottom-left corner.
+vehicle: vehicle/real_car.yaml   # relative to the project root
+mat:
+  image: mat.png
+  decor: decor.png
+  m_per_px: 0.001
+  origin: [0.0, 1.0]             # world (x, y) of the image's top-left corner
+  size_m: [0.70, 1.00]
+  paper_bgr: [150, 95, 165]      # [estimated] the pink mat in the car's camera (run 2026-12-13: S ~100;
+                                 # the phone photo gives [173, 151, 223])
+  line_bgr: [4, 3, 4]            # [estimated] black marker, as on board #1
+  floor_bgr: [100, 100, 104]     # [estimated] gray wood floor around it
+points:
+  - [0.5390, 0.0980]
+  - [0.5920, 0.1104]
+  - [0.6274, 0.1472]
+  - [0.6363, 0.2129]
+  - [0.6350, 0.2847]
+  - [0.6350, 0.3430]
+  - [0.6340, 0.4094]
+  - [0.6324, 0.4955]
+  - [0.6326, 0.5763]
+  - [0.6326, 0.6488]
+  - [0.6306, 0.7137]
+  - [0.6304, 0.7731]
+  - [0.6268, 0.8457]
+  - [0.6089, 0.8938]
+  - [0.5673, 0.9126]
+  - [0.5169, 0.9159]
+  - [0.4544, 0.9166]
+  - [0.4018, 0.9147]
+  - [0.3525, 0.9116]
+  - [0.3107, 0.9086]
+  - [0.2587, 0.9065]
+  - [0.2043, 0.9068]
+  - [0.1521, 0.9027]
+  - [0.1168, 0.8803]
+  - [0.0933, 0.8319]
+  - [0.0973, 0.7747]
+  - [0.1292, 0.7383]
+  - [0.1836, 0.7272]
+  - [0.2403, 0.7226]
+  - [0.2979, 0.7140]
+  - [0.3573, 0.6978]
+  - [0.4023, 0.6685]
+  - [0.4222, 0.6112]
+  - [0.4205, 0.5424]
+  - [0.4234, 0.4806]
+  - [0.4229, 0.4201]
+  - [0.4190, 0.3604]
+  - [0.3974, 0.3088]
+  - [0.3514, 0.2920]
+  - [0.2978, 0.2875]
+  - [0.2434, 0.2822]
+  - [0.1975, 0.2768]
+  - [0.1491, 0.2679]
+  - [0.1044, 0.2481]
+  - [0.0855, 0.2145]
+  - [0.0871, 0.1659]
+  - [0.1083, 0.1172]
+  - [0.1493, 0.0901]
+  - [0.1996, 0.0855]
+  - [0.2584, 0.0878]
+  - [0.3191, 0.0906]
+  - [0.3753, 0.0935]
+  - [0.4354, 0.0942]
+  - [0.4882, 0.0944]

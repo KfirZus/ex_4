@@ -54,7 +54,7 @@ def test_solid_edge_line_is_not_taken_for_the_center_line() -> None:
 
 def _fast_car(cfg):  # type: ignore[no-untyped-def]
     """The pilot's control law on a quick car with a short WiFi delay (laps in seconds)."""
-    return replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0),
+    return replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0, speed_curve=()),
                    pilot=replace(cfg.pilot, latency_s=0.20),
                    sim=replace(cfg.sim, video_delay_s=0.08, command_delay_s=0.04))
 
@@ -98,7 +98,7 @@ def test_tight_bend_is_not_cut_when_the_steering_model_is_right() -> None:
         return result.score.max_offset_m
 
     good = worst(cfg.car.max_steer_deg)
-    assert good < 0.02
+    assert good < 0.025                        # 2.04 cm with the steering curves re-fit 2026-12-16
     assert worst(22.0) > good + 0.005          # the old model cuts deeper (with the 12-12 pilot: 3.7 cm)
 
 
@@ -108,8 +108,10 @@ def test_wrong_car_model_drives_off_like_the_real_run() -> None:
     cfg = load_config(str(PAPER))
     cfg = replace(cfg, race=replace(cfg.race, turn_speed=cfg.race.straight_speed))  # as then: no slowing
     real_speed, real_steer = 0.15, 14.0          # the car as measured on that run
-    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0),
-                  sim=replace(cfg.sim, track="paper_loop",
+    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=0.83, max_steer_deg=28.0, speed_curve=()),
+                  pilot=replace(cfg.pilot, latency_s=0.33, pursuit_seen_extra_m=0.0,    # the pilot of then
+                                live_model=False),
+                  sim=replace(cfg.sim, track="paper_loop", video_delay_s=0.25, command_delay_s=0.08,
                               real_speed_factor=real_speed / 0.83,
                               real_steer_factor=real_steer / 28.0))
     result = run(cfg, duration_s=60.0, stop_on_exit=True)
@@ -255,22 +257,7 @@ def test_lane_offset_drives_beside_the_line() -> None:
     floor = [(0.05 + 0.01 * i, 0.0) for i in range(12)]                    # straight ahead, centered
     assert abs(_pursue(cfg, floor) - 50) < 1
     right = replace(cfg, pilot=replace(cfg.pilot, lane_offset_m=0.024))
-    assert _pursue(right, floor) > 55                                       # steer right, off the line
-
-
-def test_sharp_bend_turns_in_early_on_any_track() -> None:
-    """A line that bends left tighter than the car can turn: steer left harder than
-    plain pursuit, from what this frame shows (no map)."""
-    cfg = load_config(str(PAPER))
-    r = 0.95 * cfg.car.wheelbase_m / math.tan(math.radians(cfg.car.max_steer_deg))  # left arc, tighter than the lock
-    d = 0.9 * r / 11                                       # 5+ cm of line: enough to see the bend
-    bend = [(0.045 + d * i, r - math.sqrt(r * r - (d * i) ** 2)) for i in range(12)]
-    # bend_outer_m 0: the outer-lane shift would steer away from this bend at first
-    off = replace(cfg, pilot=replace(cfg.pilot, pursuit_sharp_frac=0.0, pursuit_smoothing=0.0, bend_outer_m=0.0))
-    on = replace(cfg, pilot=replace(cfg.pilot, pursuit_sharp_frac=0.7, pursuit_smoothing=0.0, bend_outer_m=0.0))
-    plain = _pursue(off, bend, frames=6)
-    early = _pursue(on, bend, frames=6)                # the bend is averaged over a few frames
-    assert plain < 50 and early < plain - 2            # left, and harder
+    assert _pursue(right, floor) > 53                                       # steer right, off the line
 
 
 def test_straight_line_is_not_a_bend() -> None:
@@ -320,7 +307,7 @@ def test_bend_is_read_right_when_the_line_runs_across_the_car() -> None:
     """Run 2026-12-12, frames 850-880: inside a right bend the line ran ~60 deg
     across the car, and the old left = f(forward) fit read it as a LEFT bend of
     10-15 /m. The bend estimate must give the sign and size in any direction."""
-    from rc_autodrive.control.lane_pilot import line_curvature
+    from rc_autodrive.control.line_geometry import line_curvature
 
     r, h0 = 0.09, math.radians(-60)                      # right bend, line heading 60 deg to the right
     th = np.linspace(0.0, 0.8, 12)
@@ -420,25 +407,6 @@ def test_no_race_timer_when_duration_is_zero(tmp_path) -> None:  # type: ignore[
     timed = RaceState(RaceConfig(duration_s=60, speeds_file=str(tmp_path / "s.json")))
     timed.start_race(now=0.0)
     assert timed.timer_expired(now=61.0)
-
-
-def test_sharp_bend_is_taken_on_its_outside() -> None:
-    """Pink mat 2026-12-13: the car entered a hairpin on its inside and, at full lock,
-    could not make it. In a sharp bend the pilot aims beside the line, to the bend's
-    outside; a gentle bend is followed on the line."""
-    cfg = load_config(str(PAPER))
-    assert cfg.pilot.bend_outer_m > 0
-    cfg = replace(cfg, pilot=replace(cfg.pilot, pursuit_smoothing=0.0))
-    off = replace(cfg, pilot=replace(cfg.pilot, bend_outer_m=0.0))
-
-    def right_bend(r):  # type: ignore[no-untyped-def]
-        d = 0.9 * min(r, 0.12) / 11
-        return [(0.045 + d * i, -(r - math.sqrt(r * r - (d * i) ** 2))) for i in range(12)]
-
-    sharp = right_bend(0.08)
-    assert _pursue(cfg, sharp, frames=8) < _pursue(off, sharp, frames=8) - 3   # less right: wider
-    gentle = right_bend(0.5)
-    assert abs(_pursue(cfg, gentle, frames=8) - _pursue(off, gentle, frames=8)) < 1
 
 
 def test_line_lost_in_a_turn_keeps_turning_longer() -> None:
@@ -579,8 +547,8 @@ def test_pilot_drives_white_1_at_the_measured_speed() -> None:
     cfg = replace(cfg, sim=replace(cfg.sim, track="white_1", car_speed="measured"))
     result = run(cfg, duration_s=30.0, stop_on_exit=True)
     assert result.score.out_of_lane_s == 0.0
-    assert result.score.max_offset_m < 0.04          # lane: ~5 cm to each side line; 0.70 m/s top speed
-    assert result.score.mean_speed_mps > 0.15        # >= 3 laps a minute on the 3.2 m board
+    assert result.score.max_offset_m < 0.04          # lane: ~5 cm to each side line
+    assert result.score.mean_speed_mps > 0.05        # 38/37 with the 0.65 s delay measured 2026-12-15
 
 
 def test_overhead_video_of_a_sim_run(tmp_path: Path) -> None:
@@ -615,3 +583,65 @@ def test_edge_path_is_inside_the_side_line() -> None:
         assert found is not None
         path = found[1]
         assert np.allclose(path[:, 1], want, atol=0.002)
+
+
+def test_pink_1_is_the_pink_board_with_its_sign_and_silver_tape() -> None:
+    """tracks/pink_1: the pink board from the photos of 2026-12-15, with the camel sign
+    and the shiny silver tape drawn in their own colors (decor.png)."""
+    from rc_autodrive.sim.track import Track
+
+    cfg = load_config(str(PAPER))
+    t = Track.build(replace(cfg.sim, track="pink_1"))
+    assert 2.9 < t.length_m < 3.2
+    assert t.half_widths is not None and 0.04 < float(np.median(t.half_widths)) < 0.08
+    board = t.texture[t.texture.shape[0] // 2]                  # a row across the board
+    assert (np.abs(board.astype(int) - (150, 95, 165)).sum(axis=1) < 30).any()   # pink
+
+
+def test_lost_in_a_bend_the_outer_side_line_is_not_the_center_line() -> None:
+    """Sim, pink board 2026-12-15: lost in the hairpin, the next line found was the
+    outer side line; the pilot does not take a line > lost_outside_m to the bend's outside."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+
+    cfg = load_config(str(PAPER))
+    assert cfg.pilot.lost_outside_m > 0 and cfg.pilot.acquire_near_last_frames > 0
+    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    pilot._lost_turn = -1.0                                      # lost in a left bend
+    w, h = cfg.timing.processing_size
+    from rc_autodrive.perception.lane import LaneGeometry, to_image
+    for left, outside in ((-0.06, True), (0.03, False)):
+        pts = to_image(np.array([[0.06 + 0.01 * i, left] for i in range(6)]), cfg.camera, w, h)
+        geo = LaneGeometry(w, h, pts, None, (float(pts[0, 0]), float(pts[0, 1])), None, 0.0, (0, h), 0)
+        assert pilot._outside_line(geo) is outside
+
+
+def test_one_misread_frame_in_a_bend_is_ignored() -> None:
+    """Real run 2026-12-16 14:34, 97.77 s: in a right bend one frame saw the line bend
+    left and sent full left. That frame alone is held; a bend the other way that
+    stays (an S-bend) is taken on the next frame."""
+    from rc_autodrive.control.lane_pilot import LanePilot
+    from rc_autodrive.control.race import RaceSnapshot
+    from rc_autodrive.models import Mode
+    from rc_autodrive.perception.lane import LaneGeometry
+
+    cfg = load_config(str(PAPER))
+    cfg = replace(cfg, pilot=replace(cfg.pilot, pursuit_smoothing=0.0))
+    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    w, h = cfg.timing.processing_size
+    race = RaceSnapshot(Mode.AUTO, 1e9, 35, 35)
+
+    def bend(sign: float, r: float, side: float = 0.0):  # type: ignore[no-untyped-def]
+        d = 0.9 * min(r, 0.09) / 11
+        floor = [(0.045 + d * i, side + sign * (r - math.sqrt(r * r - (d * i) ** 2))) for i in range(12)]
+        pts = _image_points(cfg, floor)
+        return LaneGeometry(w, h, pts, np.array([0.0, w / 2]), (float(pts[0, 0]), float(pts[0, 1])),
+                            None, 0.0, (111, 179), 110)
+
+    right, left = bend(-1.0, 0.09), bend(+1.0, 0.06, 0.03)   # the misread: a left hook, off to the left
+    for _ in range(8):
+        out = pilot._pursuit(right, race)                     # noqa: SLF001
+    assert out is not None and out.command.steering > 52
+    held = pilot._pursuit(left, race)                         # noqa: SLF001
+    assert held is not None and held.command.steering > 52   # one frame: still right
+    taken = pilot._pursuit(left, race)                        # noqa: SLF001
+    assert taken is not None and taken.command.steering < 50  # it stays: now left

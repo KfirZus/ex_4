@@ -47,12 +47,27 @@ class DriveCommand:
 
 
 @dataclass(frozen=True)
+class FarStrip:
+    """Full-resolution pixels of the far floor (pilot.far_preview).
+
+    ``image`` holds rows ``row0`` .. ``row0 + image.shape[0]`` of a frame of
+    ``full_size`` (width, height); the real camera passes its whole 1280x720
+    frame (row0 0), the simulator renders only the band.
+    """
+
+    image: npt.NDArray[np.uint8]
+    row0: int
+    full_size: tuple[int, int]
+
+
+@dataclass(frozen=True)
 class Frame:
     """A camera image plus when it arrived, so stale frames can be skipped (FR-36)."""
 
     image: npt.NDArray[np.uint8]
     index: int
     arrived_at: float  # time.monotonic() seconds
+    far: FarStrip | None = None   # the far floor at full resolution, when the source has it
 
     def age_s(self, now: float) -> float:
         return now - self.arrived_at

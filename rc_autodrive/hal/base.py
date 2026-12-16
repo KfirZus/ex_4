@@ -14,7 +14,7 @@ import time
 import numpy as np
 import numpy.typing as npt
 
-from rc_autodrive.models import DriveCommand, Frame
+from rc_autodrive.models import DriveCommand, FarStrip, Frame
 
 
 class DriveOutput(abc.ABC):
@@ -55,9 +55,9 @@ class LatestFrameBuffer:
         self._frame: Frame | None = None
         self._next_index = 0
 
-    def put(self, image: npt.NDArray[np.uint8]) -> Frame:
+    def put(self, image: npt.NDArray[np.uint8], far: FarStrip | None = None) -> Frame:
         with self._cond:
-            frame = Frame(image=image, index=self._next_index, arrived_at=time.monotonic())
+            frame = Frame(image=image, index=self._next_index, arrived_at=time.monotonic(), far=far)
             self._next_index += 1
             self._frame = frame
             self._cond.notify_all()

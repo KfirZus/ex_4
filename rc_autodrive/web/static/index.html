@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RC Auto-Driver console</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #181c22; --panel2: #20262e; --line: #2c333d;
+    --text: #e6e9ee; --muted: #8b95a3; --accent: #4ea1ff;
+    --good: #3ecf6e; --warn: #f0b429; --bad: #ff4d4f; --pink: #ff4fd8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.35 system-ui, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 8px 14px;
+           background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; letter-spacing: .03em;
+           background: var(--panel2); text-transform: uppercase; }
+  .badge.auto { background: #1d4f2c; color: #7dffa8; }
+  .badge.manual { background: #22406b; color: #a8d0ff; }
+  .badge.stopped { background: #5c1d1f; color: #ffb3b4; }
+  .badge.waiting { background: #3b3f46; color: #d5d9df; }
+  .muted { color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); display: inline-block; }
+  .dot.ok { background: var(--good); }
+  .spacer { flex: 1; }
+  main { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr); gap: 12px; padding: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+              margin: 0 0 8px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .video-wrap { position: relative; background: #000; border-radius: 8px; overflow: hidden; }
+  .video-wrap img { width: 100%; display: block; image-rendering: auto; }
+  .video-wrap .stale { position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+                       background: rgba(0,0,0,.55); font-size: 22px; font-weight: 700; color: var(--bad); }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+           padding: 9px 14px; font: inherit; font-weight: 600; cursor: pointer; user-select: none; }
+  button:hover { border-color: #46505e; }
+  button:active, button.held { background: #2f3a48; }
+  button.go { background: #1d6b37; border-color: #26934a; }
+  button.stop { background: #b3191c; border-color: #e0292c; font-size: 17px; padding: 9px 26px; }
+  button.small { padding: 5px 10px; font-size: 12px; }
+  kbd { font: 11px ui-monospace, monospace; background: #0b0d10; border: 1px solid var(--line);
+        border-radius: 4px; padding: 0 4px; color: var(--muted); margin-left: 4px; }
+  .sliders { display: grid; grid-template-columns: 110px 1fr 120px; gap: 6px 10px; align-items: center; margin-top: 12px; }
+  .sliders input[type=range] { width: 100%; accent-color: var(--accent); }
+  .val { font-variant-numeric: tabular-nums; }
+  .pad { display: grid; grid-template-columns: repeat(3, 64px); grid-template-rows: 52px 52px; gap: 6px; }
+  .pad button { padding: 0; font-size: 18px; }
+  .row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .wheel-box { display: flex; gap: 16px; align-items: center; }
+  .bars { flex: 1; display: grid; gap: 8px; }
+  .bar { height: 14px; background: var(--panel2); border-radius: 7px; position: relative; overflow: hidden; }
+  .bar > div { position: absolute; top: 0; bottom: 0; background: var(--accent); }
+  .bar.center::after { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: #6b7480; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+  .tile { background: var(--panel2); border-radius: 8px; padding: 7px 9px; border-left: 3px solid transparent; }
+  .tile .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .tile .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .tile .s { font-size: 11px; color: var(--muted); }
+  .tile.good { border-left-color: var(--good); } .tile.warn { border-left-color: var(--warn); } .tile.bad { border-left-color: var(--bad); }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-top: 14px; }
+  .charts .panel { background: var(--panel2); }
+  canvas.chart { width: 100%; height: 170px; display: block; }
+  .clegend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .clegend span::before { content: ""; display: inline-block; width: 12px; height: 3px; margin-right: 5px;
+                          vertical-align: middle; background: var(--c); }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  #events { max-height: 180px; overflow: auto; font: 12px ui-monospace, Consolas, monospace; }
+  #events div { padding: 1px 0; border-bottom: 1px solid #1f242b; }
+  #events .warn { color: var(--warn); } #events .bad { color: var(--bad); }
+  #map { width: 100%; border-radius: 8px; display: block; background: #000; }
+  .diag { font-size: 13px; }
+  .diag li { margin: 3px 0; }
+  a { color: var(--accent); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="conn" title="connection to the car program"></span>
+  <h1>RC Auto-Driver</h1>
+  <span class="badge waiting" id="mode">…</span>
+  <span id="timer" class="muted"></span>
+  <span id="trip" style="color:var(--bad);font-weight:700"></span>
+  <span class="spacer"></span>
+  <span id="backend" class="muted"></span>
+  <a href="/run.csv" class="muted" title="this run's per-frame log">CSV log</a>
+</header>
+
+<main>
+  <!-- LEFT: video + controls -->
+  <section class="panel">
+    <h2>Camera + lane detection <span class="muted" id="frameinfo" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div class="video-wrap">
+      <img id="video" alt="camera" src="/video.mjpg">
+      <div class="stale" id="stale">NO FRESH FRAMES</div>
+    </div>
+    <div class="legend">
+      <span><i style="background:#ffff00"></i>detected line</span>
+      <span><i style="background:#00dc00"></i>near point</span>
+      <span><i style="background:#ff0000"></i>far (look-ahead) point</span>
+      <span><i style="background:#00c8ff"></i>search areas</span>
+      <span><i style="background:#ff00ff"></i>guardrail: side line followed</span>
+      <span><i style="background:#ff8c00"></i>guardrail path</span>
+    </div>
+
+    <div class="controls">
+      <button class="go" id="bStart">Start auto<kbd>G</kbd></button>
+      <button id="bMode">Manual<kbd>M</kbd></button>
+      <button class="stop" id="bStop">STOP<kbd>X / Esc</kbd></button>
+      <button id="bCenter">Wheel straight<kbd>C</kbd></button>
+      <button id="bShot">Snapshot<kbd>P</kbd></button>
+      <button id="bReset" style="display:none">Reset sim car</button>
+      <span class="spacer"></span>
+      <button id="bQuit">Quit</button>
+    </div>
+
+    <div class="sliders">
+      <label for="sStraight">Straight speed</label>
+      <input type="range" id="sStraight" min="0" max="100" step="1">
+      <span class="val"><b id="vStraight">–</b>% <span class="muted" id="mStraight"></span></span>
+      <label for="sTurn">Turn speed</label>
+      <input type="range" id="sTurn" min="0" max="100" step="1">
+      <span class="val"><b id="vTurn">–</b>% <span class="muted" id="mTurn"></span></span>
+    </div>
+    <div class="hint">Keys 1/2 and 3/4 also step them by 1%. Turn speed can't go above straight speed. Saved to speeds.json. The m/s shown is what the pilot <i>assumes</i>; compare it with the speed chart below.</div>
+
+    <div class="row" style="margin-top:12px">
+      <div>
+        <div class="pad">
+          <span></span><button data-key="w">W</button><span></span>
+          <button data-key="a">A</button><button data-key="s">S</button><button data-key="d">D</button>
+        </div>
+      </div>
+      <div class="hint" style="max-width:340px">
+        <b>Manual driving</b> (press <b>Manual</b> first): hold <b>W</b> to drive at the straight speed,
+        <b>S</b>/<b>Space</b> to brake, <b>A</b>/<b>D</b> to steer. Let go and the car coasts to a stop.
+        Keys work while this page has focus; if the page loses focus or the connection drops,
+        the keys count as released within 0.4 s.
+        <div id="keysHeld" style="margin-top:4px"></div>
+      </div>
+    </div>
+  <!-- charts -->
+    <div class="charts">
+      <div class="panel">
+        <h2>Steering + throttle (sent) <span class="muted" style="text-transform:none">red band = line lost, pink = guardrail</span></h2>
+        <canvas class="chart" id="cCmd"></canvas>
+        <div class="clegend"><span style="--c:#4ea1ff">wheel % (50 = straight, 0 = full left)</span><span style="--c:#3ecf6e">throttle %</span></div>
+      </div>
+      <div class="panel">
+        <h2>Turn rate: what the pilot expects vs. what the camera sees (deg/s, + = left)</h2>
+        <canvas class="chart" id="cRate"></canvas>
+        <div class="clegend"><span style="--c:#f0b429">model (commands sent one latency ago)</span><span style="--c:#ff4fd8">measured from the camera</span><span style="--c:#9aa4b1" id="lgSimRate">sim truth</span></div>
+      </div>
+      <div class="panel">
+        <h2>Speed (m/s): assumed vs. actual</h2>
+        <canvas class="chart" id="cSpeed"></canvas>
+        <div class="clegend"><span style="--c:#f0b429">assumed by the pilot's speed model</span><span style="--c:#ff4fd8">estimated: assumed × measured power</span><span style="--c:#9aa4b1">sim truth</span></div>
+      </div>
+      <div class="panel">
+        <h2>Frame freshness (ms)</h2>
+        <canvas class="chart" id="cFresh"></canvas>
+        <div class="clegend"><span style="--c:#4ea1ff">time between frames</span><span style="--c:#f0b429">frame age when processed</span><span style="--c:#3ecf6e">processing time</span><span style="--c:#ff4d4f">stall limit</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- RIGHT: wheel, metrics, map, events -->
+  <section style="display:grid;gap:12px;align-content:start">
+    <div class="panel">
+      <h2>Steering + throttle sent</h2>
+      <div class="wheel-box">
+        <svg id="wheel" width="150" height="150" viewBox="-80 -80 160 160">
+          <g id="wheelG">
+            <circle r="70" fill="none" stroke="#c8ced6" stroke-width="12"/>
+            <circle r="70" fill="none" stroke="#2a2f36" stroke-width="2"/>
+            <rect x="-62" y="-6" width="124" height="12" rx="5" fill="#c8ced6"/>
+            <rect x="-6" y="0" width="12" height="62" rx="5" fill="#c8ced6"/>
+            <circle r="17" fill="#3b4450" stroke="#c8ced6" stroke-width="4"/>
+            <rect x="-4" y="-78" width="8" height="16" rx="2" fill="#ff4d4f"/>
+          </g>
+        </svg>
+        <div class="bars">
+          <div><span class="muted">wheel</span> <b class="val" id="steerTxt">–</b></div>
+          <div class="bar center"><div id="steerBar"></div></div>
+          <div><span class="muted">throttle</span> <b class="val" id="speedTxt">–</b></div>
+          <div class="bar"><div id="speedBar" style="left:0;background:var(--good)"></div></div>
+          <div class="muted" style="font-size:12px" id="rateTxt"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Live metrics</h2>
+      <div class="tiles" id="tiles"></div>
+    </div>
+
+    <div class="panel" id="diagPanel">
+      <h2>What the numbers say</h2>
+      <ul class="diag" id="diag" style="margin:0;padding-left:18px"></ul>
+    </div>
+
+    <div class="panel" id="mapPanel" style="display:none">
+      <h2>Simulator: board from above</h2>
+      <img id="map" alt="map">
+    </div>
+
+    <div class="panel">
+      <h2>Events</h2>
+      <div id="events"></div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const WINDOW_S = 20;            // seconds shown in the charts
+let samples = [];               // per-frame samples from the server
+let seq = 0, evSeq = 0, st = null, lastOk = 0, slidersBusy = 0;
+
+// ---------- server calls ----------
+async function post(url, body) {
+  try {
+    const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (j.error) addEvent({t: null, text: "error: " + j.error, level: "bad"});
+    return j;
+  } catch (e) { addEvent({t: null, text: "no connection: " + e, level: "bad"}); }
+}
+const act = (a) => post("/api/action", {action: a});
+
+async function poll() {
+  try {
+    const r = await fetch(`/api/state?since=${seq}&ev=${evSeq}`, {cache: "no-store"});
+    const j = await r.json();
+    seq = j.seq; evSeq = j.event_seq; st = j.status; lastOk = performance.now();
+    if (j.samples.length) {
+      samples.push(...j.samples);
+      const tEnd = samples[samples.length - 1].t;
+      while (samples.length && samples[0].t < tEnd - WINDOW_S - 2) samples.shift();
+    }
+    j.events.forEach(addEvent);
+    render();
+  } catch (e) { /* shown by the connection dot */ }
+  $("conn").className = "dot" + (performance.now() - lastOk < 1500 ? " ok" : "");
+  setTimeout(poll, 100);
+}
+
+// ---------- buttons ----------
+$("bStart").onclick = () => act("start");
+$("bMode").onclick = () => act("mode");
+$("bStop").onclick = () => act("stop");
+$("bCenter").onclick = () => act("center");
+$("bShot").onclick = () => act("snapshot");
+$("bReset").onclick = () => act("reset_sim");
+$("bQuit").onclick = async () => {
+  if (!confirm("Stop the car and quit the program?")) return;
+  await act("quit");
+  document.body.innerHTML = "<h2 style='padding:30px'>Program stopped. Run it again to reconnect.</h2>";
+};
+
+// ---------- sliders ----------
+function sliderSend() {
+  slidersBusy = performance.now();
+  post("/api/speeds", {straight: +$("sStraight").value, turn: +$("sTurn").value});
+}
+["sStraight", "sTurn"].forEach(id => {
+  $(id).addEventListener("input", () => {
+    slidersBusy = performance.now();
+    if (id === "sStraight" && +$("sTurn").value > +$("sStraight").value) $("sTurn").value = $("sStraight").value;
+    $("vStraight").textContent = $("sStraight").value; $("vTurn").textContent = $("sTurn").value;
+  });
+  $(id).addEventListener("change", sliderSend);
+});
+
+// ---------- manual keys (held) ----------
+const held = new Set();
+let keyTimer = null;
+function sendKeys() { post("/api/keys", {keys: [...held]}); }
+function setHeld(k, on) {
+  const had = held.has(k);
+  if (on) held.add(k); else held.delete(k);
+  if (had === on) return;
+  document.querySelectorAll(`[data-key="${k === " " ? "s" : k}"]`).forEach(b => b.classList.toggle("held", on || (k === "s" && held.has(" "))));
+  sendKeys();
+  if (held.size && !keyTimer) keyTimer = setInterval(sendKeys, 100);   // dead man's switch: keep re-sending
+  if (!held.size && keyTimer) { clearInterval(keyTimer); keyTimer = null; }
+}
+const DRIVE = {KeyW: "w", KeyA: "a", KeyS: "s", KeyD: "d", Space: " ", ArrowUp: "w", ArrowLeft: "a", ArrowDown: "s", ArrowRight: "d"};
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" && e.code.startsWith("Arrow")) return;   // let sliders use arrows
+  if (DRIVE[e.code]) { e.preventDefault(); setHeld(DRIVE[e.code], true); return; }
+  if (e.repeat) return;
+  switch (e.code) {
+    case "KeyG": act("start"); break;
+    case "KeyM": act("mode"); break;
+    case "KeyX": case "Escape": act("stop"); break;
+    case "KeyC": act("center"); break;
+    case "KeyP": act("snapshot"); break;
+    case "Digit1": act("speed_down"); break;
+    case "Digit2": act("speed_up"); break;
+    case "Digit3": act("turn_down"); break;
+    case "Digit4": act("turn_up"); break;
+  }
+});
+window.addEventListener("keyup", (e) => { if (DRIVE[e.code]) { e.preventDefault(); setHeld(DRIVE[e.code], false); } });
+// Buttons give focus back after a click, so Space (brake) never re-clicks the last button.
+document.addEventListener("click", (e) => { if (e.target.closest("button")) document.activeElement.blur(); });
+window.addEventListener("blur", () => { [...held].forEach(k => setHeld(k, false)); });
+document.querySelectorAll("[data-key]").forEach(b => {
+  const k = b.dataset.key;
+  b.addEventListener("pointerdown", (e) => { e.preventDefault(); b.setPointerCapture(e.pointerId); setHeld(k, true); });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(ev => b.addEventListener(ev, () => setHeld(k, false)));
+});
+
+// ---------- events ----------
+function addEvent(e) {
+  const d = document.createElement("div");
+  d.className = e.level || "";
+  d.textContent = (e.t != null ? e.t.toFixed(1).padStart(7) + "s  " : "         ") + e.text;
+  const box = $("events");
+  box.prepend(d);
+  while (box.children.length > 150) box.lastChild.remove();
+}
+
+// ---------- charts (plain canvas, no libraries) ----------
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw || 1e-9))), n = raw / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
+}
+function fmtTick(v, span) { const d = span >= 20 ? 0 : span >= 2 ? 1 : span >= 0.2 ? 2 : 3; return (+v.toFixed(d)).toString(); }
+function drawChart(canvas, series, opts) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== W * dpr || canvas.height !== H * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const L = 40, R = 8, T = 6, B = 18, pw = W - L - R, ph = H - T - B;
+  if (!samples.length) return;
+  const tEnd = samples[samples.length - 1].t, t0 = tEnd - WINDOW_S;
+  const vis = samples.filter(s => s.t >= t0);
+  let lo = opts.min, hi = opts.max;
+  if (lo == null || hi == null) {
+    let a = Infinity, b = -Infinity;
+    vis.forEach(s => series.forEach(se => { const v = se.get(s); if (v != null && isFinite(v)) { a = Math.min(a, v); b = Math.max(b, v); } }));
+    (opts.include || []).forEach(v => { a = Math.min(a, v); b = Math.max(b, v); });
+    if (!isFinite(a)) { a = 0; b = 1; }
+    if (b - a < (opts.minSpan || 1e-6)) { const m = (a + b) / 2; a = m - (opts.minSpan || 1) / 2; b = m + (opts.minSpan || 1) / 2; }
+    const step = niceStep((b - a) / 4);
+    lo = lo ?? Math.floor(a / step) * step; hi = hi ?? Math.ceil(b / step) * step;
+    if (hi - lo < step) hi = lo + step;
+  }
+  const X = (t) => L + (t - t0) / WINDOW_S * pw, Y = (v) => T + (1 - (v - lo) / (hi - lo)) * ph;
+  // background bands (line lost / guardrail)
+  if (opts.bands) {
+    for (let i = 0; i < vis.length - 1; i++) {
+      const c = opts.bands(vis[i]); if (!c) continue;
+      ctx.fillStyle = c; ctx.fillRect(X(vis[i].t), T, Math.max(1, X(vis[i + 1].t) - X(vis[i].t)), ph);
+    }
+  }
+  // grid
+  ctx.strokeStyle = "#2a3039"; ctx.fillStyle = "#8b95a3"; ctx.font = "11px system-ui"; ctx.lineWidth = 1;
+  for (let k = 0; k <= 4; k++) {
+    const v = lo + (hi - lo) * k / 4, y = Y(v);
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + pw, y); ctx.stroke();
+    ctx.fillText(fmtTick(v, hi - lo), 2, y + 4);
+  }
+  for (let s = 0; s <= WINDOW_S; s += 5) {
+    const x = L + s / WINDOW_S * pw;
+    ctx.fillText(`-${WINDOW_S - s}s`, x - 12, H - 4);
+  }
+  (opts.hlines || []).forEach(h => {
+    if (h.v < lo || h.v > hi) return;
+    ctx.strokeStyle = h.c; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(L, Y(h.v)); ctx.lineTo(L + pw, Y(h.v)); ctx.stroke(); ctx.setLineDash([]);
+  });
+  // series
+  series.forEach(se => {
+    ctx.strokeStyle = se.c; ctx.lineWidth = se.w || 1.6; ctx.beginPath();
+    let pen = false;
+    vis.forEach(s => {
+      const v = se.get(s);
+      if (v == null || !isFinite(v)) { if (!se.connect) pen = false; return; }
+      const x = X(s.t), y = Y(Math.max(lo, Math.min(hi, v)));
+      if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; }
+    });
+    ctx.stroke();
+  });
+}
+
+function drawCharts() {
+  const band = (s) => s.mode !== "auto" ? null : s.edge ? "rgba(255,79,216,.16)" : !s.lf ? "rgba(255,77,79,.18)" : null;
+  drawChart($("cCmd"), [
+    {get: s => s.st, c: "#4ea1ff"},
+    {get: s => s.sp, c: "#3ecf6e"},
+  ], {min: 0, max: 100, bands: band, hlines: [{v: 50, c: "#555e6a"}]});
+  drawChart($("cRate"), [
+    {get: s => s.sr, c: "#9aa4b1", w: 1},
+    {get: s => s.rm, c: "#f0b429", connect: true},
+    {get: s => s.rr, c: "#ff4fd8", connect: true},
+  ], {minSpan: 40, include: [0], bands: band, hlines: [{v: 0, c: "#555e6a"}]});
+  drawChart($("cSpeed"), [
+    {get: s => s.sv, c: "#9aa4b1", w: 1},
+    {get: s => s.vm, c: "#f0b429"},
+    {get: s => s.ve, c: "#ff4fd8"},
+  ], {minSpan: 0.05, include: [0]});
+  const stall = st && st.stall_gap_s ? st.stall_gap_s * 1000 : null;
+  drawChart($("cFresh"), [
+    {get: s => s.dt, c: "#4ea1ff"},
+    {get: s => s.age, c: "#f0b429"},
+    {get: s => s.proc, c: "#3ecf6e"},
+  ], {minSpan: 60, include: [0, stall || 0], hlines: stall ? [{v: stall, c: "#ff4d4f"}] : []});
+}
+
+// ---------- status rendering ----------
+function tile(k, v, s, cls) { return `<div class="tile ${cls || ""}"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s || ""}</div></div>`; }
+const f = (v, d = 0, u = "") => v == null ? "–" : (+v).toFixed(d) + u;
+function avg(arr) { const a = arr.filter(v => v != null && isFinite(v)); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : null; }
+function pct(arr, p) { const a = arr.filter(v => v != null).sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(p * a.length))] : null; }
+
+function render() {
+  if (!st) return;
+  const m = $("mode"); m.textContent = st.mode + (st.free_drive ? " (free)" : ""); m.className = "badge " + st.mode;
+  $("timer").textContent = st.time_left == null ? "no time limit" : st.time_left.toFixed(1) + " s left";
+  $("trip").textContent = st.tripped ? "STOPPED: " + st.tripped : "";
+  $("backend").textContent = st.backend === "sim" ? `simulator · ${st.track}` : `real car (${st.backend})`;
+  $("bMode").firstChild.textContent = st.mode === "manual" ? (st.free_drive ? "Leave manual" : "Back to auto") : "Manual";
+  $("bReset").style.display = st.is_sim ? "" : "none";
+  if (st.is_sim && $("mapPanel").style.display === "none") { $("mapPanel").style.display = ""; $("map").src = "/map.mjpg"; }
+
+  if (performance.now() - slidersBusy > 1500) {
+    $("sStraight").value = st.straight; $("sTurn").value = st.turn;
+    $("vStraight").textContent = st.straight; $("vTurn").textContent = st.turn;
+  }
+  $("mStraight").textContent = `≈${f(st.v_straight, 3)} m/s`;
+  $("mTurn").textContent = `≈${f(st.v_turn, 3)} m/s`;
+  $("keysHeld").innerHTML = st.keys.length ? "held: " + st.keys.map(k => `<kbd>${k === " " ? "Space" : k.toUpperCase()}</kbd>`).join(" ") : "";
+
+  // wheel: steering 0 = full left. Drawn at up to ±135° for full lock.
+  const steer = st.cmd.steering, ang = (steer - 50) / 50 * 135;
+  $("wheelG").setAttribute("transform", `rotate(${ang})`);
+  const sb = $("steerBar");
+  sb.style.left = Math.min(50, steer) + "%"; sb.style.width = Math.abs(steer - 50) + "%";
+  const wdeg = (50 - steer) / 50 * st.max_steer_deg;
+  $("steerTxt").textContent = `${steer.toFixed(0)}%  (${Math.abs(wdeg).toFixed(0)}° ${wdeg > 0.5 ? "left" : wdeg < -0.5 ? "right" : "straight"})`;
+  $("speedBar").style.width = st.cmd.speed + "%";
+  $("speedTxt").textContent = `${st.cmd.speed.toFixed(0)}%`;
+  const last = samples[samples.length - 1];
+  $("rateTxt").textContent = last ? `turn rate model ${f(last.rm, 0)}°/s · measured ${f(last.rr, 0)}°/s` + (last.sr != null ? ` · sim ${f(last.sr, 0)}°/s` : "") : "";
+
+  // freshness
+  const live = st.frame_live_ms;
+  $("stale").style.display = live != null && live > 700 ? "flex" : "none";
+  $("frameinfo").textContent = live == null ? "waiting for video…" : `newest frame ${live} ms old`;
+
+  // tiles
+  const rec = samples.filter(s => s.t >= (last ? last.t - 3 : 0));
+  const dtAvg = avg(rec.map(s => s.dt)), dtMax = pct(rec.map(s => s.dt), 0.99);
+  const ageAvg = avg(rec.map(s => s.age)), procAvg = avg(rec.map(s => s.proc));
+  const lr = st.line_rate;
+  const stallMs = (st.stall_gap_s || 0.3) * 1000;
+  const sg = st.side_gain;
+  const lrRatio = sg.left != null && sg.right != null ? sg.left / sg.right : null;
+  let html = "";
+  html += tile("Frame rate", f(st.fps, 1), "frames/s processed", st.fps == null ? "" : st.fps >= 15 ? "good" : st.fps >= 8 ? "warn" : "bad");
+  html += tile("Frame gap", f(dtAvg, 0, " ms"), `worst ${f(dtMax, 0)} ms (stall > ${stallMs.toFixed(0)})`, dtMax == null ? "" : dtMax < stallMs ? "good" : "bad");
+  html += tile("Frame age", f(ageAvg, 0, " ms"), `arrival → decision, limit ${st.max_frame_age_ms}`, ageAvg == null ? "" : ageAvg < 60 ? "good" : "warn");
+  html += tile("Processing", f(procAvg, 1, " ms"), "per frame", procAvg == null ? "" : procAvg < 25 ? "good" : "warn");
+  html += tile("Assumed delay", f(st.latency_cfg_s * 1000, 0, " ms"), "pilot.latency_s (WiFi + video)");
+  html += tile("Line found", lr == null ? "–" : f(lr * 100, 0, "%"), "last 2 s", lr == null ? "" : lr > 0.9 ? "good" : lr > 0.6 ? "warn" : "bad");
+  html += tile("Power (turn gain)", st.power == null ? "?" : "×" + f(st.power, 2), st.power == null ? "measured after a few turns" : "real turn ÷ model turn", st.power == null ? "" : st.power < 1.8 ? "good" : st.power < 3 ? "warn" : "bad");
+  html += tile("Left / right", sg.left == null && sg.right == null ? "–" : `${f(sg.left, 1)} / ${f(sg.right, 1)}`, lrRatio == null ? "gain per turn side" : `left is ${f(lrRatio * 100, 0)}% of right`, lrRatio == null ? "" : Math.abs(lrRatio - 1) < 0.2 ? "good" : "warn");
+  html += tile("Governor", st.governor == null ? "–" : f(st.governor * 100, 0, "%"), "throttle kept by the battery governor", st.governor == null ? "" : st.governor >= 0.99 ? "good" : "warn");
+  html += tile("Battery", st.battery == null ? (st.is_sim ? "n/a" : "?") : f(st.battery * 100, 0, "%"), st.is_sim ? "simulator" : "from measured power", st.battery == null ? "" : st.battery > 0.3 ? "good" : st.battery > 0.15 ? "warn" : "bad");
+  html += tile("Stale skipped", st.stale_skipped, `of ${st.processed} frames`, st.stale_skipped ? "warn" : "good");
+  if (last && last.sv != null) {
+    const ratio = last.vm > 0.001 ? last.sv / last.vm : null;
+    html += tile("Sim speed", f(last.sv, 3, " m/s"), ratio == null ? "true speed" : `${f(ratio, 2)}× assumed`, last.off ? "bad" : "good");
+  }
+  st.lines.forEach(l => { html += tile("Car / sim", `<span style="font-size:13px">${l.replace(/</g, "&lt;")}</span>`, ""); });
+  $("tiles").innerHTML = html;
+
+  // plain-language diagnosis
+  const notes = [];
+  if (live != null && live > 700) notes.push(`<b style="color:var(--bad)">No fresh video</b> for ${(live / 1000).toFixed(1)} s: WiFi or the camera stream stalled. The watchdog stops the car.`);
+  if (dtMax != null && dtMax > stallMs) notes.push(`Frame gaps up to ${dtMax.toFixed(0)} ms in the last 3 s: the video stutters, so the pilot steers on old pictures.`);
+  if (st.power != null && st.power > 1.8) notes.push(`The car turns <b>${st.power.toFixed(1)}×</b> harder/faster than the pilot's model: it is faster than assumed (fresh battery?). The governor cuts throttle to ${f((st.governor || 1) * 100, 0)}%.`);
+  if (st.power != null && st.power < 0.7) notes.push(`The car turns only ${st.power.toFixed(1)}× the model: slower than assumed (tired battery, or stuck wheels).`);
+  if (lrRatio != null && Math.abs(lrRatio - 1) >= 0.2) notes.push(`Steering is uneven: left turns reach ${f(lrRatio * 100, 0)}% of the right-turn rate. Check the steering trim or add a left/right gain.`);
+  if (lr != null && lr < 0.7 && st.mode === "auto") notes.push(`The line is found only ${f(lr * 100, 0)}% of the time: lower the speeds, or check the lighting / line color.`);
+  if (ageAvg != null && ageAvg > 80) notes.push(`Frames wait ${ageAvg.toFixed(0)} ms before a decision: the laptop is busy.`);
+  if (!notes.length) notes.push(st.mode === "auto" ? "Nothing unusual right now." : "Press <b>Start auto</b> (G) or <b>Manual</b> (M) to drive. Charts fill as frames come in.");
+  $("diag").innerHTML = notes.map(n => `<li>${n}</li>`).join("");
+
+  drawCharts();
+}
+
+$("video").onerror = () => setTimeout(() => { $("video").src = "/video.mjpg?" + Date.now(); }, 1000);
+poll();
+</script>
+</body>
+</html>

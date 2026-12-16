@@ -24,14 +24,17 @@ class CarState:
 
 
 class BicycleCar:
-    def __init__(self, cfg: CarConfig, x: float, y: float, yaw: float) -> None:
+    def __init__(self, cfg: CarConfig, x: float, y: float, yaw: float, left_steer_factor: float = 1.0) -> None:
         self.cfg = cfg
+        self.left_steer_factor = left_steer_factor   # a weaker left lock, like the real car
         self.state = CarState(x, y, yaw)
 
     def step(self, command: DriveCommand, dt: float) -> None:
         c, s = self.cfg, self.state
         # steering 0 = full left. Left is a positive (counter-clockwise) wheel angle.
-        target_wheel = math.radians(c.max_steer_deg) * (50.0 - command.steering) / 50.0
+        target_wheel = c.wheel_rad(command.steering)        # car.steer_curve_*: the measured shape
+        if target_wheel > 0:
+            target_wheel *= self.left_steer_factor
         max_dw = math.radians(c.steer_rate_dps) * dt
         s.wheel_rad += max(-max_dw, min(max_dw, target_wheel - s.wheel_rad))
         target_v = c.speed_mps(command.speed)

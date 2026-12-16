@@ -29,7 +29,7 @@ import cv2
 from rc_autodrive.config import ConfigError, load_config
 from rc_autodrive.control.lane_pilot import LanePilot
 from rc_autodrive.control.race import RaceSnapshot
-from rc_autodrive.models import Frame, Mode
+from rc_autodrive.models import FarStrip, Frame, Mode
 from rc_autodrive.telemetry.overlay import draw_overlay
 
 
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             index += 1
             t = index / fps
             image = cv2.resize(raw, (w, h), interpolation=cv2.INTER_AREA)  # like the car stream (FR-2)
-            out = pilot.decide(Frame(image, index, t), race, now=t)
+            out = pilot.decide(Frame(image, index, t, far=FarStrip(raw, 0, (raw.shape[1], raw.shape[0]))), race, now=t)
             found += out.line_found
             status = "line" if out.line_found else ("GUARDRAIL" if out.debug.get("edge") else "NO LINE")
             view = draw_overlay(image, out.geometry, out.command,

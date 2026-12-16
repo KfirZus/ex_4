@@ -18,7 +18,7 @@ import numpy.typing as npt
 
 from rc_autodrive.config import AppConfig
 from rc_autodrive.hal.base import Camera, DriveOutput
-from rc_autodrive.models import DriveCommand
+from rc_autodrive.models import DriveCommand, FarStrip
 from rc_autodrive.sim.world import SimWorld
 
 log = logging.getLogger(__name__)
@@ -63,23 +63,25 @@ class SimCamera(Camera):
         sim = self._cfg.sim
         dt = 1.0 / sim.physics_hz
         frame_period = 1.0 / sim.fps
-        pending: collections.deque[tuple[float, npt.NDArray[np.uint8]]] = collections.deque()
+        pending: collections.deque[tuple[float, npt.NDArray[np.uint8], FarStrip | None]] = collections.deque()
         t_wall0 = time.monotonic()
         next_frame = 0.0
         while self._running.is_set():
             target = time.monotonic() - t_wall0
-            image = None
+            image = far = None
             with self.lock:
                 while self.world.time_s < target:
                     self.world.step(dt)
                 if self.world.time_s >= next_frame:
                     image = self.world.render()
+                    far = self.world.render_far()
                     next_frame += frame_period
                 laps = self.world.score.laps
             if image is not None:
-                pending.append((time.monotonic() + sim.video_delay_s, image))
+                pending.append((time.monotonic() + sim.video_delay_s, image, far))
             while pending and pending[0][0] <= time.monotonic():
-                self.buffer.put(pending.popleft()[1])
+                _, image, far = pending.popleft()
+                self.buffer.put(image, far)
             if laps > self._laps_logged:
                 self._laps_logged = laps
                 log.info("lap", extra={"laps": laps})

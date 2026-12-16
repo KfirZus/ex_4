@@ -102,11 +102,18 @@ class CenterLineDetector:
         self._long: npt.NDArray[np.bool_] = np.zeros(1, bool)
         self._size: npt.NDArray[np.intp] = np.zeros(1, np.intp)
         self._last_x: float | None = None
+        self._hint_x: float | None = None      # where the center line was last seen (kept through a short loss)
+        self._hint_age = 0                     # frames since then
+        self._floor_sat: npt.NDArray[np.uint8] | None = None
+        self._sign_px: npt.NDArray[np.bool_] | None = None
+        self._sign: npt.NDArray[np.bool_] = np.zeros(1, bool)   # per blob: part of a road sign
+        self._mat_sat_lim = 0.0
         self._bg_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))  # "the floor around"
         self._kind_vote: float | None = None   # auto mode: > 0 white lines, < 0 black lines
 
     def reset(self) -> None:
         self._last_x = None
+        self._hint_x = None
 
     def _track_kind(self, floor: npt.NDArray[np.uint8], median: float) -> bool:
         """Auto mode: True = white lines on a dark mat, False = black lines on paper.
@@ -205,7 +212,7 @@ class CenterLineDetector:
                     expected = points[-1][0] + dxdy * (points[-1][1] - y)
                 far: list[float] = []
                 for run in np.split(xs, splits):
-                    if run.size > max_run or not self._on_paper(y, run, w):
+                    if run.size > max_run or not self._on_paper(y, run, w) or self._on_sign(run, y):
                         continue  # too wide, or not a line on the paper (frame edge, floor)
                     cx = float(run.mean())
                     if abs(cx - expected) <= limit and (best is None or abs(cx - expected) < abs(best - expected)):
@@ -247,13 +254,33 @@ class CenterLineDetector:
             # Count real blobs, not specks: an edge-line piece or a checkered
             # start line is one blob, however many row gaps the tracking saw.
             blobs = set()
+            seq: list[tuple[int, tuple[float, float], tuple[float, float]]] = []  # blob, first, last point
             for x, y in points:
                 if y >= roi_top:
                     k = int(self._labels[int(y), min(max(int(round(x)), 0), w - 1)])
                     if k and self._size[k] >= cfg.min_dash_px:
                         blobs.add(k)
+                        if seq and seq[-1][0] == k:
+                            seq[-1] = (k, seq[-1][1], (x, y))
+                        else:
+                            seq.append((k, (x, y), (x, y)))
             gaps = len(blobs) - 1
+            if self._floor_sat is not None and gaps > 0:
+                # Colored mat: between two dashes lies the mat itself. Between two
+                # pieces of a shiny (silver) solid line, whose dark rim breaks up,
+                # lies gray tape, not the mat: no gap there.
+                gaps = sum(1 for a, b in zip(seq, seq[1:]) if a[0] != b[0] and self._mat_between(a[2], b[1]))
         return points, gaps
+
+    def _mat_between(self, p: tuple[float, float], q: tuple[float, float]) -> bool:
+        """The middle of the segment p-q shows the colored mat (saturated, not dark)."""
+        assert self._floor_sat is not None and self._gray is not None
+        sat = self._floor_sat
+        t = np.linspace(0.3, 0.7, 5)
+        xs = np.clip(np.round(p[0] + (q[0] - p[0]) * t).astype(int), 0, sat.shape[1] - 1)
+        ys = np.clip(np.round(p[1] + (q[1] - p[1]) * t).astype(int), 0, sat.shape[0] - 1)
+        mat = (sat[ys, xs] >= self._mat_sat_lim) & (self._gray[ys, xs] >= self._paper_lim)
+        return bool(mat.any())
 
     def _on_paper(self, y: int, run: npt.NDArray[np.intp], w: int) -> bool:
         """A line has its track surface on both sides: rejects floor, frame edges and paint.
@@ -286,7 +313,7 @@ class CenterLineDetector:
         return True
 
     def _find_blobs(self, mask: npt.NDArray[np.bool_], h: int, w: int, roi_top: int,
-                    top_limit: int) -> None:
+                    top_limit: int, core: npt.NDArray[np.bool_] | None = None) -> None:
         """Label the dark blobs in the search area and mark the long ones (solid lines).
 
         A dash is a short blob (about 2 cm on the floor); a solid edge line is
@@ -294,6 +321,11 @@ class CenterLineDetector:
         length is measured on the floor (``max_dash_m``); farther up one pixel
         row spans several cm of floor, so there a blob counts as long when it
         spans more than ``max_dash_px`` pixels.
+
+        Long dashes with short gaps (the pink board: 3.6 cm dashes, 1.3-2 cm
+        gaps) blur into one long blob 10-20 cm ahead in the looser blob mask;
+        ``core`` (the line mask) still shows the gaps, so such a blob is split
+        back into its dashes (``_split_chain``).
         """
         area = np.zeros((h, w), np.uint8)
         area[top_limit:] = mask[top_limit:]
@@ -302,6 +334,12 @@ class CenterLineDetector:
         self._long = np.zeros(count, bool)
         self._size = np.bincount(labels.ravel(), minlength=count)
         self._axis = np.zeros((count, 2))   # a dash's direction on the floor (0 = unknown)
+        self._sign = np.zeros(count, bool)
+        if self._sign_px is not None:
+            # A drawn road sign (pink board: a red triangle with a black outline, a
+            # black camel and a black post): every dark blob touching its red is part
+            # of it, never a dash or a side line.
+            self._sign[np.unique(labels[self._sign_px & (labels > 0)])] = True
         for k in range(1, count):
             ys, xs = np.nonzero(labels == k)
             if len(xs) < 3:
@@ -319,6 +357,73 @@ class CenterLineDetector:
                 self._long[k] = float(proj.max() - proj.min()) > self._cfg.max_dash_m
                 if sv[0] > 2.0 * sv[1]:    # clearly elongated: its long axis is the line's direction
                     self._axis[k] = vt[0]
+                    if self._long[k] and core is not None and self._cfg.dash_gap_rows > 0:
+                        self._split_chain(k, ys, xs, g.mean(axis=0), vt[0], core, w, h, roi_top)
+
+    def _split_chain(self, k: int, ys: npt.NDArray[np.intp], xs: npt.NDArray[np.intp],
+                     mean: npt.NDArray[np.float64], axis: npt.NDArray[np.float64],
+                     core: npt.NDArray[np.bool_], w: int, h: int, roi_top: int) -> None:
+        """Split a long blob into dashes where ``core`` shows gaps along it.
+
+        The blob is scanned along its main direction in the image (rows, or
+        columns for a blob lying across the image). ``dash_gap_rows`` or more
+        lines in a row of the blob with no core pixel is a gap between dashes;
+        measured in image lines, not on the floor, since far away one row
+        spans several mm of floor and a solid line's rows then look far apart.
+        Only when every core piece between gaps is dash-like on the floor
+        (``min_dash_m`` to ``max_dash_m``; a piece cut off by the frame edge or
+        the near-zone limit only at most ``max_dash_m``), and at least one
+        piece is whole, is the blob relabelled as separate dashes; a solid
+        line, whose dark core breaks into odd specks (the shiny tape), stays
+        one long blob.
+        """
+        cfg = self._cfg
+        near = ys >= roi_top
+        if (core[ys, xs] & near).sum() < 6:
+            return
+        across = np.ptp(xs[near]) > np.ptp(ys[near])        # lies across the image: scan columns
+        pos = xs if across else ys
+        lo = int(pos[near].min())
+        n = int(pos[near].max()) - lo + 1
+        has = np.zeros(n, bool)
+        sel = near & core[ys, xs]
+        has[pos[sel] - lo] = True
+        on = np.flatnonzero(has)
+        cuts: list[float] = []                              # image line of each gap's middle
+        pieces: list[tuple[int, int]] = []
+        start = int(on[0])
+        for a_, c_ in zip(on[:-1], on[1:]):
+            if c_ - a_ - 1 >= cfg.dash_gap_rows:
+                pieces.append((start, int(a_)))
+                cuts.append(lo + (a_ + c_) / 2)
+                start = int(c_)
+        pieces.append((start, int(on[-1])))
+        if len(pieces) < 2:
+            return
+        whole = 0
+        for p0, p1 in pieces:
+            m = sel & (pos >= lo + p0) & (pos <= lo + p1)
+            g = to_ground(np.stack([xs[m], ys[m]], axis=1).astype(np.float64), self._cam, w, h)
+            proj = g @ axis
+            length = float(proj.max() - proj.min()) if len(g) else 0.0
+            # cut off by the near-zone limit or the frame edge: it may be longer than seen
+            cut = bool(m.any() and (ys[m].min() <= roi_top or ys[m].max() >= h - 1
+                                    or xs[m].min() <= 0 or xs[m].max() >= w - 1))
+            if length > cfg.max_dash_m or (not cut and length < cfg.min_dash_m):
+                return                  # too long for a dash, or a short speck of a broken solid line
+            whole += not cut
+        if whole == 0:
+            return
+        piece = np.searchsorted(np.asarray(cuts), pos)       # 0 .. len(cuts), far pixels included
+        base = len(self._long)
+        assert self._labels is not None
+        self._labels[ys, xs] = np.where(piece == 0, k, base + piece - 1)
+        extra = len(cuts)
+        self._long = np.concatenate([self._long, np.zeros(extra, bool)])
+        self._long[k] = False
+        self._size = np.bincount(self._labels.ravel(), minlength=base + extra)
+        self._axis = np.vstack([self._axis, np.tile(axis, (extra, 1))])
+        self._sign = np.concatenate([self._sign, np.full(extra, self._sign[k])])
 
     def edge_lines(self, max_fwd_m: float, min_len_m: float = 0.04,
                    max_width_m: float = 0.012) -> list[npt.NDArray[np.float64]]:
@@ -333,7 +438,7 @@ class CenterLineDetector:
             return []
         h, w = self._labels.shape
         out: list[npt.NDArray[np.float64]] = []
-        for k in np.flatnonzero(self._long):
+        for k in np.flatnonzero(self._long & ~self._sign):
             ys, xs = np.nonzero(self._labels == k)
             if len(xs) < 6:
                 continue
@@ -358,6 +463,12 @@ class CenterLineDetector:
                 g = g[::-1]
             out.append(g)
         return out
+
+    def _on_sign(self, run: npt.NDArray[np.intp], y: int) -> bool:
+        if self._labels is None or len(self._sign) < 2:
+            return False
+        k = self._labels[y, int(run[len(run) // 2])]
+        return bool(k and k < len(self._sign) and self._sign[k])
 
     def _on_long_blob(self, x: float, y: int) -> bool:
         if self._labels is None:
@@ -390,7 +501,13 @@ class CenterLineDetector:
                     cx = float(run.mean())
                     if all(abs(cx - x) > cfg.max_jump_px for x in starts):
                         starts.append(cx)
-        starts.sort(key=lambda x: abs(x - w / 2))
+        # The closest center line: right after a loss, first the candidates nearest
+        # where the line was last seen, not nearest the middle of the image (sim,
+        # pink board 2026-12-15: in a hairpin the faint dashes left the view and the
+        # middle of the image held the outer side line, the car followed it off).
+        hint = self._hint_x if (self._hint_x is not None and cfg.acquire_near_last_frames > 0
+                                and self._hint_age <= cfg.acquire_near_last_frames) else w / 2
+        starts.sort(key=lambda x: abs(x - hint))
         for x0 in starts[:6]:
             points, gaps = self._track(mask, x0, h, w, roi_top, top_limit)
             if len(points) >= self._need(gaps) and (gaps > 0 or not cfg.require_dashes):
@@ -409,6 +526,8 @@ class CenterLineDetector:
         else:
             self.bright_lines = cfg.line_color == "bright"
         self._sat = None
+        self._floor_sat = None            # saturation image, on a colored mat only
+        self._sign_px = None              # around road-sign red, on a colored mat only
         self._paper_lim = float(cfg.paper_min_gray)
         if not self.bright_lines:                            # black tape on white paper
             thr = cfg.line_threshold
@@ -416,6 +535,7 @@ class CenterLineDetector:
                 thr = min(thr, cfg.dark_line_ratio * median)
                 self._paper_lim = min(self._paper_lim, cfg.paper_ratio * median)
             mask = gray < thr
+            core = mask.copy()                # dark enough by itself: shows the gaps between dashes
             extra = np.zeros_like(mask)
             if cfg.colored_floor_sat > 0 and image.ndim == 3:
                 # On a colored mat black tape is first of all gray: on the pink mat
@@ -423,8 +543,28 @@ class CenterLineDetector:
                 # it while its brightness almost matched the mat. Only on a clearly
                 # colored floor (median S ~100 on the mat; white paper under warm
                 # light ~50-60, and there the test fired on paper noise).
-                sat = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
-                if float(np.median(sat[roi_top:])) >= cfg.colored_floor_sat:
+                hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+                sat = hsv[:, :, 1]
+                floor_sat = float(np.median(sat[roi_top:]))
+                if floor_sat >= cfg.colored_floor_sat:
+                    self._floor_sat = sat
+                    self._mat_sat_lim = cfg.mat_gap_sat_ratio * floor_sat
+                    if cfg.sign_sat_ratio > 0:
+                        # Road-sign red: far more saturated and darker than the pink mat
+                        # (photo 2026-12-15: red S 142 V 149, mat S 82 V 212). A dark
+                        # line's blurred rim keeps the mat's saturation, so it is not red.
+                        val = hsv[:, :, 2]
+                        hue = hsv[:, :, 0].astype(np.int16)
+                        mat_v = float(np.median(val[roi_top:]))
+                        mat_h = int(np.median(hue[roi_top:]))
+                        to_red = np.minimum(hue, 180 - hue)                  # hue distance to red (0)
+                        d = np.abs(hue - mat_h)
+                        to_mat = np.minimum(d, 180 - d)
+                        # not near-black either: a dark pixel's hue and saturation are noise,
+                        # and the dark rim of a line on the mat keeps the mat's hue
+                        red = ((sat > cfg.sign_sat_ratio * floor_sat) & (to_red < to_mat)
+                               & (val < 0.85 * mat_v) & (val > 0.45 * mat_v)).astype(np.uint8)
+                        self._sign_px = cv2.dilate(red, np.ones((3, 3), np.uint8), iterations=2) > 0
                     bg_sat = cv2.morphologyEx(sat, cv2.MORPH_DILATE, self._bg_kernel)
                     extra |= sat.astype(np.float32) < cfg.low_sat_ratio * bg_sat.astype(np.float32)
             blob_mask = gray < self._paper_lim if cfg.dark_line_ratio > 0 else mask.copy()
@@ -434,6 +574,7 @@ class CenterLineDetector:
         else:                                                # white lines on a dark floor
             thr = cfg.bright_line_threshold if cfg.line_color == "auto" else cfg.line_threshold
             mask = gray > thr                                # FR-6
+            core = mask.copy()
             blob_mask = mask.copy()   # lengths are measured before the color filter: where a
                                       # white edge line touches yellow paint, the filter would
                                       # cut it into dash-sized pieces
@@ -445,7 +586,7 @@ class CenterLineDetector:
             self._gray = 255 - gray
         top_limit = int(cfg.lookahead_min_row * h)
         if cfg.require_dashes:
-            self._find_blobs(blob_mask, h, w, roi_top, top_limit)
+            self._find_blobs(blob_mask, h, w, roi_top, top_limit, core=core)
         far_row = int(np.clip(ground_row(lookahead_m, self._cam, w, h), top_limit, roi_top))
 
         gaps = 0
@@ -461,11 +602,13 @@ class CenterLineDetector:
         in_near = pts[(pts[:, 1] >= roi_top) & (pts[:, 1] <= roi_bottom)] if len(pts) else pts
         if len(in_near) < self._need(gaps):
             self._last_x = None  # lost: search again from the middle next frame, not the old spot
+            self._hint_age += 1
             return LaneGeometry(w, h, pts, None, None, None, 0.0, (roi_top, roi_bottom), far_row)
 
         near_fit = np.polyfit(in_near[:, 1], in_near[:, 0], 1)  # FR-7
         y_near = (roi_top + roi_bottom) / 2
         x_near = float(np.polyval(near_fit, y_near))
+        self._hint_x, self._hint_age = x_near, 0
         if cfg.require_dashes:
             # Dashed line: next frame starts at the dash seen nearest the car. A
             # straight fit through a bend's dashes, extended to the frame bottom,

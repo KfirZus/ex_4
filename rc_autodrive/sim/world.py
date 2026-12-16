@@ -15,7 +15,7 @@ import numpy as np
 import numpy.typing as npt
 
 from rc_autodrive.config import AppConfig
-from rc_autodrive.models import DriveCommand
+from rc_autodrive.models import DriveCommand, FarStrip
 from rc_autodrive.sim.camera import FpvCamera
 from rc_autodrive.sim.car_model import BicycleCar
 from rc_autodrive.sim.track import Track
@@ -58,8 +58,13 @@ class SimWorld:
             base = replace(base, max_speed_mps=cfg.car.max_speed_mps)
         car_cfg = replace(base, max_speed_mps=base.max_speed_mps * cfg.sim.real_speed_factor,
                           max_steer_deg=base.max_steer_deg * cfg.sim.real_steer_factor)
-        self.car = BicycleCar(car_cfg, x, y, yaw)
+        self.car = BicycleCar(car_cfg, x, y, yaw, cfg.sim.real_left_steer_factor)
         self.camera = FpvCamera(cfg.camera, cfg.sim, cfg.timing.processing_size, seed)
+        # pilot.far_preview reads the far floor at the real camera's full size: render that band too
+        self.far_camera = None
+        if cfg.pilot.far_preview and cfg.sim.far_size[0] > 0:
+            self.far_camera = FpvCamera(cfg.camera, replace(cfg.sim, supersample=1, shake_deg=0.0),
+                                        cfg.sim.far_size, seed, band=cfg.pilot.far_band)
         self.time_s = 0.0
         self.score = Score(lap_times=[])
         self._commands: collections.deque[tuple[float, DriveCommand]] = collections.deque()
@@ -110,6 +115,14 @@ class SimWorld:
     def render(self) -> npt.NDArray[np.uint8]:
         st = self.car.state
         return self.camera.render(self.track, st.x, st.y, st.yaw)
+
+    def render_far(self) -> FarStrip | None:
+        """The far band at full size (pilot.far_preview), or None."""
+        if self.far_camera is None:
+            return None
+        st = self.car.state
+        img = self.far_camera.render(self.track, st.x, st.y, st.yaw)
+        return FarStrip(img, self.far_camera.row0, self.cfg.sim.far_size)
 
     @property
     def out_of_lane(self) -> bool:

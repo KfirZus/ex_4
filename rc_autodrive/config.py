@@ -7,6 +7,8 @@ out-of-range value fails loudly at start-up instead of halfway through a race.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from pathlib import Path
@@ -34,6 +36,7 @@ class NetworkConfig:
     control_port: int = 23458
     rtsp_url: str = "rtsp://172.16.11.1/live/ch00_1"
     connect_timeout_s: float = 5.0
+    rtsp_low_delay: bool = False   # FFmpeg: no input buffering or frame reordering
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,10 @@ class CameraConfig:
     height_m: float = 0.09
     pitch_deg: float = 18.0
     hfov_deg: float = 100.0
+    # Frames per second the camera sends. The camera's turn measurement times frames by their
+    # number (index / fps): WiFi delivers them in bursts (15 ms, then 100 ms apart), so the
+    # arrival time made the measured turn rate swing 15-300 deg/s (runs of 2026-12-16 19:40).
+    fps: float = 25.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,41 @@ class CarConfig:
         top = float(np.interp(100.0, xs, ys))
         return self.max_speed_mps * float(np.interp(pct, xs, ys)) / max(top, 1e-9)
 
+    # Measured steering: ((command %, wheel angle as a fraction of max_steer_deg), ...)
+    # per side, command % = how far from straight (0) to full lock (100). Empty = the
+    # angle grows linearly to max_steer_deg. The real car is far from linear
+    # (2026-12-16: 34 % of the right lock already gave 0.77 of it).
+    steer_curve_left: tuple[tuple[float, float], ...] = ()
+    steer_curve_right: tuple[tuple[float, float], ...] = ()
+
+    def _steer_curve(self, left: bool) -> tuple[list[float], list[float]] | None:
+        curve = self.steer_curve_left if left else self.steer_curve_right
+        if not curve:
+            return None
+        return [0.0] + [float(c) for c, _ in curve], [0.0] + [float(f) for _, f in curve]
+
+    def wheel_rad(self, steering: float) -> float:
+        """Wheel angle (rad, left positive) for a steering command 0..100 (0 = full left)."""
+        cmd = max(-100.0, min(100.0, 2.0 * (50.0 - steering)))      # + = left
+        curve = self._steer_curve(cmd > 0)
+        frac = abs(cmd) / 100.0 if curve is None else float(np.interp(abs(cmd), *curve))
+        return math.copysign(math.radians(self.max_steer_deg) * frac, cmd)
+
+    def steering_for(self, wheel_rad: float) -> float:
+        """The steering command 0..100 that gives this wheel angle (inverse of wheel_rad)."""
+        frac = abs(wheel_rad) / max(math.radians(self.max_steer_deg), 1e-9)
+        curve = self._steer_curve(wheel_rad > 0)
+        if curve is None:
+            cmd = min(frac, 1.0) * 100.0
+        else:
+            xs, ys = curve
+            cmd = float(np.interp(min(frac, ys[-1]), ys, xs))
+        return 50.0 - math.copysign(cmd, wheel_rad) / 2.0
+
+    def lock_rad(self) -> float:
+        """The tighter of the two full-lock wheel angles (rad)."""
+        return min(abs(self.wheel_rad(0.0)), abs(self.wheel_rad(100.0)))
+
 
 @dataclass(frozen=True)
 class PilotConfig:
@@ -141,6 +183,8 @@ class PilotConfig:
     max_line_px: int = 0           # widest dark/bright run that can be a line; 0 = frame width / 4
     require_dashes: bool = False   # only accept a broken (dashed) line, never a solid edge line
     max_dash_m: float = 0.06       # with require_dashes: a blob longer than this on the floor is a solid line
+    dash_gap_rows: int = 0         # a long blob whose core has gaps of this many image lines, between dash-long pieces, is dashes (0 = off)
+    min_dash_m: float = 0.01       # ...each inner piece at least this long on the floor
     max_dash_px: float = 40.0      # with require_dashes: a blob spanning more pixels than this is a solid line
     min_dash_px: int = 8           # with require_dashes: smaller blobs are specks, not dashes
     max_gap_m: float = 0.05        # floor distance allowed between two dashes of one line (0 = off)
@@ -148,6 +192,8 @@ class PilotConfig:
     auto_dark_mat_gray: float = 70.0  # at or below this = dark mat with white lines; between: by contrast
     colored_floor_sat: float = 0.0    # dark lines: on a floor at least this saturated (HSV S), a pixel whose
     low_sat_ratio: float = 0.6        # saturation is < low_sat_ratio x the floor around it is line too (0 = off)
+    mat_gap_sat_ratio: float = 0.6   # colored mat: a gap between dashes shows the mat, saturation >= this x the floor's
+    sign_sat_ratio: float = 0.0      # colored mat: darker pixels this many x more saturated than the mat are a road sign (0 = off)
     paper_min_gray: int = 140      # with require_dashes: a line needs paper this bright on both sides
     dark_line_ratio: float = 0.0   # dark lines: threshold = min(line_threshold, ratio x floor median); 0 = off
     paper_ratio: float = 0.0       # with dark_line_ratio: paper beside a line >= min(paper_min_gray, ratio x median)
@@ -168,6 +214,9 @@ class PilotConfig:
     boost_max_offset_m: float = 0.015  # ...and only while the car is this close to the line
     boost_settle_s: float = 0.0      # ...and only once the line has run straight this long since the last bend
     boost_brake_s: float = 0.0       # boost cut by a bend: this long at turn_speed minus the boost (0 = off)
+    acquire_near_last_frames: int = 0   # line lost: search near where it was seen, for this many frames (0 = middle)
+    lost_outside_m: float = 0.0     # lost in a bend: a line found this far on its outside is a side line (0 = off)
+    lost_turn_bend: float = 0.0      # or: the last seen line bent at least this much (1/m) = lost in a turn (0 = off)
     lost_turn_min: float = 0.0       # line lost while steering this far from straight (0-50) = lost in a turn (0 = off)...
     lost_turn_stop_s: float = 1.0    # ...then keep turning, at full lock, this long before stopping
     stall_gap_s: float = 0.0         # frames further apart than this = the camera stalled (0 = off)
@@ -179,19 +228,50 @@ class PilotConfig:
     # car's wheelbase; works for any camera height and tilt, e.g. the level 6401 lens.
     steering_law: str = "image"
     pursuit_max_fit_m: float = 0.45  # ignore line points farther ahead than this
+    # Far bend preview: follow the line on from the tracked near part into the far
+    # floor, read at the camera's full resolution (Frame.far). False = off.
+    far_preview: bool = False
+    far_band: tuple[float, float] = (0.55, 0.70)   # image rows (fractions of the height) it reads
+    far_max_m: float = 0.35          # no farther than this ahead
     curv_straight: float = 1.0       # 1/m: path curvature below this = straight
     curv_sharp: float = 4.0          # 1/m: above this = sharp turn (turn speed)
     pursuit_smoothing: float = 0.0   # 0..0.9: share of the previous steering kept each frame
+    pursuit_seen_extra_m: float = 0.0  # pursuit target at most this far past the farthest seen line point (0 = off)
     edge_fallback: bool = False      # center line lost: follow the solid side line, edge_offset_m inside it (FR-12)
     edge_offset_m: float = 0.05      # ...center line to a side line, on the floor
     lane_offset_m: float = 0.0       # pursuit: drive this far right of the center line (- = left). SRS 2.2: 0, on it
-    bend_outer_m: float = 0.0        # in a sharp bend drive this far to its OUTSIDE of the line (0 = off)
-    bend_outer_from: float = 5.0     # 1/m: the seen line bends this tightly -> start moving out...
-    bend_outer_full: float = 10.0    # ...and this tightly -> the whole bend_outer_m
-    pursuit_sharp_frac: float = 0.0  # turn in early when the line bends > this x the car's tightest turn (0 = off)
+    live_speed_share: float = 0.5    # how much of the measured turn gain is speed (rest: steering), 0-1
+    live_curve: bool = False         # also learn, per steering size and side, how hard it really turns
+    live_model: bool = False         # learn the real speed and left/right steering from the camera while driving
     turn_gain_ok: float = 0.0        # slow down when the camera sees the car turn > this x the model's rate (0 = off)
     turn_gain_min_scale: float = 0.35  # never cut the throttle below this fraction
+    turn_gain_bend_ok: float = 0.0   # in a bend, cut only above this gain (0 = turn_gain_ok as on straights)
     turn_gain_min_speed: float = 0.0  # ...and never cuts the throttle below this % (0 = no floor)
+
+
+@dataclass(frozen=True)
+class StepConfig:
+    """Stop-and-go pilot (control/step_pilot.py): plan on a standing frame, drive a stretch blind."""
+
+    enabled: bool = False            # True = use the stop-and-go pilot instead of the continuous one
+    speed: int = 0                   # throttle % while driving a stretch (0 = race.turn_speed)
+    settle_s: float = 0.3            # no motion seen since the stop: a frame counts as standing this long + pilot.latency_s after it
+    still_frames: int = 2            # ...and once this many frames in a row show the floor not moving
+    settle_timeout_s: float = 1.0    # ...or after this long anyway
+    presteer_s: float = 0.15         # turn the wheel with throttle 0 up to this long before setting off (big changes)
+    start_lag_s: float = 0.15        # from throttle on until the car really rolls
+    step_frac: float = 0.6           # drive this share of how far along the line is seen...
+    min_step_m: float = 0.03         # ...but at least this far...
+    max_step_m: float = 0.20         # ...and at most this far
+    lookahead_m: float = 0.06        # pure-pursuit look-ahead of the planned path
+    min_visible_m: float = 0.08      # a stretch ends where at least this much of the seen line is still in view
+    hard_turn_m: float = 0.08        # ...and after this much turning near full lock
+    view_margin: float = 0.8         # ...within this share of the camera's half field of view
+    lost_step_m: float = 0.04        # no line seen: creep this far at full lock round the last bend...
+    lost_steps: int = 3              # ...this many times, then stand and wait for the line
+    learn: bool = True               # at each stop, correct the speed and steering model from where the line is now
+    learn_range: tuple[float, float] = (0.4, 2.5)   # ...within these factors
+    first_step_m: float = 0.12       # ...and until the speed has been measured once (in a bend), no longer stretches
 
 
 @dataclass(frozen=True)
@@ -199,6 +279,7 @@ class SimConfig:
     """3D simulator (SRS section 8)."""
 
     track: str = "default"
+    far_size: tuple[int, int] = (0, 0)   # full frame size the far band is rendered at for far_preview (0 = none)
     lane_half_width_m: float = 0.22
     line_width_m: float = 0.018
     boundary_width_m: float = 0.018
@@ -218,6 +299,7 @@ class SimConfig:
     car_speed: str = "measured"
     real_speed_factor: float = 1.0  # sim car speed / the pilot's speed model: stress test a wrong calibration
     real_steer_factor: float = 1.0  # sim car wheel angle / the pilot's model (same, for the steering lock)
+    real_left_steer_factor: float = 1.0  # and the left lock only (real car 2026-12-15: left ~half the right)
     blur_px: float = 0.8
     noise_std: float = 4.0
     jpeg_quality: int = 70
@@ -240,6 +322,7 @@ class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     car: CarConfig = field(default_factory=CarConfig)
     pilot: PilotConfig = field(default_factory=PilotConfig)
+    step: StepConfig = field(default_factory=StepConfig)
     sim: SimConfig = field(default_factory=SimConfig)
 
 
@@ -255,11 +338,12 @@ def _section(cls: type, raw: Any, name: str) -> Any:
         raise ConfigError(f"unknown key(s) in '{name}': {sorted(unknown)}")
     values = dict(raw)
     for key in ("checksum_inputs", "processing_size", "near_roi", "floor_bgr",
-                "line_bgr", "boundary_bgr", "wall_bgr", "mat_bgr"):
+                "line_bgr", "boundary_bgr", "wall_bgr", "mat_bgr", "far_band", "far_size", "learn_range"):
         if key in values:
             values[key] = tuple(values[key])
-    if "speed_curve" in values:
-        values["speed_curve"] = tuple(tuple(float(v) for v in pair) for pair in values["speed_curve"])
+    for key in ("speed_curve", "steer_curve_left", "steer_curve_right"):
+        if key in values:
+            values[key] = tuple(tuple(float(v) for v in pair) for pair in values[key])
     return cls(**values)
 
 
@@ -306,6 +390,11 @@ def validate(cfg: AppConfig) -> None:
     if curve and (any(len(c) != 2 or c[1] < 0 for c in curve)
                   or any(b[0] <= a[0] for a, b in zip(curve, curve[1:])) or not 0 < curve[0][0] <= 100):
         raise ConfigError("car.speed_curve must be [[pct, m/s], ...] with pct rising, 0 < pct <= 100")
+    for name in ("steer_curve_left", "steer_curve_right"):
+        sc = getattr(cfg.car, name)
+        if sc and (any(len(c) != 2 for c in sc) or not 0 < sc[0][0] or sc[-1][0] > 100
+                   or any(b[0] <= a[0] or b[1] <= a[1] for a, b in zip(sc, sc[1:])) or sc[0][1] <= 0):
+            raise ConfigError(f"car.{name} must be [[command %, fraction], ...] with both rising, 0 < % <= 100")
     if cfg.sim.car_speed not in ("measured", "spec"):
         raise ConfigError("sim.car_speed must be 'measured' or 'spec'")
     if cfg.sim.supersample < 1:
@@ -326,7 +415,8 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
     sections = {
         "network": NetworkConfig, "protocol": ProtocolConfig, "timing": TimingConfig,
         "safety": SafetyConfig, "race": RaceConfig, "logging": LoggingConfig,
-        "camera": CameraConfig, "car": CarConfig, "pilot": PilotConfig, "sim": SimConfig,
+        "camera": CameraConfig, "car": CarConfig, "pilot": PilotConfig, "step": StepConfig,
+        "sim": SimConfig,
     }
     unknown = set(raw) - set(sections) - {"backend"}
     if unknown:

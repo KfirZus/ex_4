@@ -46,11 +46,14 @@ def test_charged_battery_car_stays_in_the_lane() -> None:
     cfg = load_config(str(PAPER))
     # As then: the pilot's model 4x too slow (now: calibrated on a tired battery at a
     # quarter of the measured top speed); the sim car drives at the real top speed.
-    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=cfg.car.max_speed_mps / 4.0),
-                  sim=replace(cfg.sim, track="paper_s", real_speed_factor=4.0))
+    cfg = replace(cfg, car=replace(cfg.car, max_speed_mps=0.15, speed_curve=()),     # the model of then
+                  pilot=replace(cfg.pilot, latency_s=0.33, pursuit_seen_extra_m=0.0),
+                  race=replace(cfg.race, straight_speed=35, turn_speed=30),
+                  sim=replace(cfg.sim, track="paper_s", real_speed_factor=4.0,
+                              video_delay_s=0.25, command_delay_s=0.08))
     result = run(cfg, duration_s=30.0, stop_on_exit=True)
     assert result.score.time_s >= 29.9
-    off = replace(cfg, pilot=replace(cfg.pilot, turn_gain_ok=0.0),       # as then: no governor
+    off = replace(cfg, pilot=replace(cfg.pilot, turn_gain_ok=0.0, live_model=False),  # as then: no governor
                   race=replace(cfg.race, turn_speed=cfg.race.straight_speed))  # and no slowing in bends
     assert run(off, duration_s=30.0, stop_on_exit=True).score.time_s < 29.0
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from rc_autodrive.config import AppConfig
 from rc_autodrive.control.lane_pilot import LanePilot
@@ -90,7 +91,16 @@ class App:
         self.recorder = CsvRecorder(cfg.logging.record_dir)
         if cfg.logging.record_camera and hasattr(self.camera, "set_recording"):
             self.camera.set_recording(self.recorder.run_dir / "camera.mp4")
-        pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        # the real car keeps what the camera learned about its steering between runs
+        memory = Path(cfg.logging.record_dir) / "learned_steering.json" if cfg.backend.value == "udp" else None
+        if pilot is None and cfg.step.enabled:
+            from rc_autodrive.control.step_pilot import StepPilot
+            pilot = StepPilot(cfg.pilot, cfg.step, cfg.camera, cfg.car,
+                              timed_settle=cfg.backend.value != "udp",
+                              ramp_pct_per_s=cfg.safety.throttle_ramp_pct_per_s)
+            log.info("stop-and-go pilot (step.enabled)")
+        pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car, memory=memory)
+        self.pilot = pilot
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)
@@ -223,6 +233,29 @@ class App:
             summary = self.summary()
             self._shutdown()
             cv2.destroyAllWindows()
+        return summary
+
+    def run_web(self, host: str = "127.0.0.1", port: int = 8000, open_browser: bool = True) -> RunSummary:
+        """The operator window as a local web page (rc_autodrive.web), no OpenCV window."""
+        import webbrowser
+
+        from rc_autodrive.web.server import WebConsole
+        console = WebConsole(self, host, port)
+        self._start_threads()
+        console.start()
+        print(f"\n  Web console: {console.url}   (Ctrl+C or the Quit button to stop)\n", flush=True)
+        if open_browser:
+            webbrowser.open(console.url)
+        try:
+            while not console.quit_requested.is_set():
+                console.tick()
+                time.sleep(0.015)
+        except KeyboardInterrupt:
+            log.info("ctrl+c received")
+        finally:
+            summary = self.summary()
+            self._shutdown()
+            console.stop()
         return summary
 
     def _draw(self) -> None:

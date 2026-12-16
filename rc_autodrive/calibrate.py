@@ -1,6 +1,7 @@
 """Measure the real car from its own camera: steering range, turn radius, speed, delay.
 
     python -m rc_autodrive.calibrate drive                 # car on the floor: scripted test drive
+    python -m rc_autodrive.calibrate drive --curve         # the steering table: 16 wheel values
     python -m rc_autodrive.calibrate analyze runs/calib_X  # results + suggested config values
     python -m rc_autodrive.calibrate analyze runs/<run>    # also works on a normal run (camera.mp4 + log.csv)
     python -m rc_autodrive.calibrate track camera.mp4 --from 4 --to 48   # a hand-pushed lap
@@ -49,6 +50,9 @@ from rc_autodrive.perception.lane import to_ground
 # Test bytes: the template's "full lock" is 0x40 / 0xC0, but the packet byte
 # goes 0..255 and the real lock may lie beyond it. Center first and last.
 TEST_STEER_BYTES = (0x80, 0x60, 0x40, 0x20, 0x00, 0xA0, 0xC0, 0xE0, 0xFF)
+# drive --curve: wheel commands, % of full lock from straight, each side (the sizes the pilot's
+# live_curve learns separately), smallest first, alternating sides so the car stays near its start
+CURVE_SIZES = (5, 10, 14, 20, 28, 40, 65, 100)
 FLOW_SIZE = (640, 360)
 MIN_SPEED = 0.02      # m/s: slower readings are untracked floor, not motion
 YAW_SIZE = (320, 180)
@@ -154,8 +158,10 @@ def raw_packet(cfg: AppConfig, steer_byte: int, throttle_byte: int) -> bytes:
 
 
 def drive(cfg: AppConfig, throttle_pct: float, move_s: float, pause_s: float, out_dir: Path,
-          steer_bytes: tuple[int, ...] = TEST_STEER_BYTES) -> Path:
+          steer_bytes: tuple[int, ...] = TEST_STEER_BYTES, wait: bool = False) -> Path:
+    """``wait``: after each steering byte the car stops until Enter (time to put it back)."""
     import socket
+    import threading
 
     from rc_autodrive.hal.udp_car import RtspCamera   # needs the car's WiFi
 
@@ -179,11 +185,17 @@ def drive(cfg: AppConfig, throttle_pct: float, move_s: float, pause_s: float, ou
     stop = raw_packet(cfg, p.steering_center, p.throttle_stop)
     try:
         t0 = time.monotonic()
-        for duration, s_byte, t_byte in steps:
+        for n, (duration, s_byte, t_byte) in enumerate(steps):
             print(f"  steering byte 0x{s_byte:02X}  throttle byte 0x{t_byte:02X}  for {duration:.1f} s")
             packet = raw_packet(cfg, s_byte, t_byte)
             end = time.monotonic() + duration
-            while (now := time.monotonic()) < end:
+            go_on: threading.Event | None = None
+            if wait and t_byte == p.throttle_stop and n + 1 < len(steps):
+                go_on = threading.Event()
+                threading.Thread(target=lambda e=go_on: (time.sleep(duration), input(
+                    f"  [{n // 2 + 1}/{len(steps) // 2}] put the car back at the start, then press Enter "),
+                    e.set()), daemon=True).start()
+            while (now := time.monotonic()) < end or (go_on is not None and not go_on.is_set()):
                 if now - last_send >= send_every:
                     sock.sendto(packet, addr)
                     last_send = now
@@ -367,11 +379,60 @@ def _suggest(cfg: AppConfig, results: dict[tuple[int, int], tuple[float, float]]
             radius = sp / abs(yr)
             print(f"     tightest radius {side}: {radius:.2f} m -> car.max_steer_deg: "
                   f"{math.degrees(math.atan(car.wheelbase_m / radius)):.1f}  (with wheelbase {car.wheelbase_m} m)")
+    _suggest_curve(cfg, results)
     print("  (meters scale with camera.height_m; turn rates in deg/s do not)")
     print("  Do not touch the car during the test: lifting or turning it by hand spoils that byte's numbers.")
     if not any(sp > MIN_SPEED for _, sp in results.values()):
         print("  speed '?': the floor had too little texture to track (plain tiles). Turn rates are still\n"
               "  valid; for speed and radius drive on the paper mat or a textured floor.")
+
+
+def curve_bytes(cfg: AppConfig) -> tuple[int, ...]:
+    """drive --curve: the steering bytes of every size, left and right in turn, straight first."""
+    builder = PacketBuilder(cfg.protocol)
+    out = [builder.steering_byte(50.0)]
+    for size in CURVE_SIZES:
+        out += [builder.steering_byte(50.0 - size / 2), builder.steering_byte(50.0 + size / 2)]
+    return tuple(out)
+
+
+def _suggest_curve(cfg: AppConfig, results: dict[tuple[int, int], tuple[float, float]]) -> None:
+    """car.steer_curve_left/right from the turn rate of each held wheel value (drive --curve).
+
+    All at one throttle, so the turn rate is speed x curvature with the same
+    speed: each size's share of the full-lock rate is its share of the
+    full-lock curvature. The full lock itself stays what the config says.
+    """
+    p, car = cfg.protocol, cfg.car
+    builder = PacketBuilder(p)
+    by_byte = {sb: yr for (sb, _), (yr, _) in results.items()}
+    # the car's pull with the wheel straight is not the steering's doing (it is learned live):
+    # measure every size from the straight byte's turn rate (2026-12-16 calib: -9 deg/s at 0x80)
+    pull = by_byte.get(p.steering_center, 0.0)
+    if abs(pull) > 0.03:
+        print(f"  (straight 0x{p.steering_center:02X} turns {math.degrees(pull):+.0f} deg/s: "
+              "every size below is measured from that)")
+    by_byte = {sb: yr - pull for sb, yr in by_byte.items()}
+    for side, sign, name in (("left", -1.0, "steer_curve_left"), ("right", 1.0, "steer_curve_right")):
+        rows = []
+        for size in CURVE_SIZES:
+            b = builder.steering_byte(50.0 + sign * size / 2)
+            if b in by_byte:
+                rows.append((size, -sign * by_byte[b]))          # turn rate toward that side, rad/s
+        if len(rows) < 4 or rows[-1][0] != 100 or rows[-1][1] <= 0.03:
+            continue
+        lock_frac = abs(car.wheel_rad(50.0 + sign * 50.0)) / math.radians(car.max_steer_deg)
+        k_lock = math.tan(math.radians(car.max_steer_deg) * lock_frac)
+        pts, prev = [], 0.0
+        for i, (size, rate) in enumerate(rows):
+            share = max(0.0, rate / rows[-1][1])
+            frac = math.atan(k_lock * min(share, 1.0)) / math.radians(car.max_steer_deg)
+            frac = lock_frac if i == len(rows) - 1 else min(frac, lock_frac - 0.01 * (len(rows) - i))
+            prev = max(frac, prev + 0.005) if pts else max(frac, 0.01)   # the table must rise, above 0
+            pts.append(f"[{size}, {prev:.3f}]")
+        print(f"  car.{name}: [{', '.join(pts)}]")
+        print(f"     ({side} turn rates: " + ", ".join(f"{s} %: {math.degrees(r):+.0f}" for s, r in rows)
+              + " deg/s)")
 
 
 # --------------------------------------------------------------------------
@@ -416,6 +477,10 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--move", type=float, default=2.5, help="seconds per steering byte")
     d.add_argument("--pause", type=float, default=1.5, help="seconds stopped between them")
     d.add_argument("--bytes", default=None, help="steering bytes to try, e.g. 0x90,0xA0,0x70")
+    d.add_argument("--curve", action="store_true",
+                   help="measure the steering table: 16 wheel values (5-100 %% each side), 2 s each; "
+                        "after each one the car waits for Enter so you can put it back")
+    d.add_argument("--no-wait", action="store_true", help="--curve: do not wait for Enter between values")
     a = sub.add_parser("analyze", help="results for a calib_ run or a normal run folder")
     a.add_argument("run", type=Path)
     a.add_argument("--from", dest="start", type=float, default=0.0, help="skip the first seconds of the log")
@@ -433,7 +498,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "drive":
         thr = cfg.race.turn_speed if args.throttle is None else args.throttle
         out = Path(cfg.logging.record_dir) / f"calib_{time.strftime('%Y%m%d_%H%M%S')}"
-        steer_bytes = (tuple(int(b, 0) for b in args.bytes.split(",")) if args.bytes else TEST_STEER_BYTES)
+        if args.curve:
+            steer_bytes = curve_bytes(cfg)
+            if "--move" not in (argv or sys.argv):
+                args.move = 2.0
+        else:
+            steer_bytes = (tuple(int(b, 0) for b in args.bytes.split(",")) if args.bytes else TEST_STEER_BYTES)
         if not all(0 <= b <= 0xFF for b in steer_bytes):
             print("--bytes: each must be 0x00..0xFF", file=sys.stderr)
             return 2
@@ -441,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"test drive: {n} steering bytes x ({args.move:.1f} s moving + {args.pause:.1f} s stopped) "
               f"at {thr:.0f} % throttle. Ctrl+C stops the car.")
         try:
-            drive(cfg, thr, args.move, args.pause, out, steer_bytes)
+            drive(cfg, thr, args.move, args.pause, out, steer_bytes, wait=args.curve and not args.no_wait)
         except KeyboardInterrupt:
             print("stopped")
         except ConnectionError as exc:
