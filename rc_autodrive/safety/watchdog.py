@@ -35,6 +35,8 @@ class TripReason(str, Enum):
     HEARTBEAT_STALL = "heartbeat sender stalled"
     EMERGENCY_STOP = "emergency stop"
     RACE_END = "race timer ended"
+    PILOT_ERROR = "pilot kept failing"
+    WATCHDOG_ERROR = "watchdog check failed"
     SHUTDOWN = "program exit"
 
 
@@ -144,6 +146,10 @@ class Watchdog:
             except Exception:  # the watchdog must never die silently
                 log.exception("watchdog check failed; stopping car")
                 self._sender.latch_neutral()
+                try:
+                    self.trip(TripReason.WATCHDOG_ERROR)   # so the race shows STOPPED, not AUTO
+                except Exception:
+                    log.exception("watchdog trip failed")
             time.sleep(period)
 
     def stop(self) -> None:

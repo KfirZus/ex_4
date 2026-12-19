@@ -1,0 +1,132 @@
+# =============================================================================
+#  Center-line redesign profile (branch claude/project-thread-huqs54).
+#  One pilot only: stop-and-go along the dashed middle line, side lines as
+#  backup. Run with:  python -m rc_autodrive --config config.center.yaml
+#  Every key is checked at start (rc_autodrive/config.py): a typo or an unsafe
+#  value stops the program before the car moves.
+#  MEASURED = taken on the real car or board.  ASSUMED = still to be measured.
+# =============================================================================
+
+backend: udp
+
+network:
+  car_ip: 172.16.11.1
+  control_port: 23458
+  rtsp_url: rtsp://172.16.11.1/live/ch00_1
+  connect_timeout_s: 5.0
+  rtsp_low_delay: true           # FFmpeg nobuffer + low_delay; set false if the video breaks up
+
+protocol:
+  base_packet_hex: "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+  steering_offset: 9
+  throttle_offset: 10
+  checksum_offset: 14
+  checksum_inputs: [9, 10, 11]
+  steering_full_left: 0x00       # MEASURED 2026-12-09: full lock is 0x00 / 0xFF, not 0x40 / 0xC0
+  steering_center: 0x80
+  steering_full_right: 0xFF
+  invert_steering: false
+  throttle_stop: 0x80
+  throttle_max: 0xC0
+
+timing:
+  heartbeat_hz: 20.0
+  max_frame_age_ms: 150          # stop-and-go plans on still frames, so a little age is harmless
+  processing_size: [320, 180]    # small copy for the screen; perception uses the full 1280x720 frame
+
+safety:
+  watchdog_hz: 50.0
+  loop_stall_timeout_s: 0.30
+  frame_timeout_s: 1.0
+  stop_burst_count: 10
+  stop_burst_interval_s: 0.02
+
+race:
+  duration_s: 0                  # 0 = no time limit (test drives)
+  straight_speed: 45             # pulse throttle (%); the kick comes on top (stepper.kick_pct)
+  turn_speed: 45
+  speed_step: 1
+  speeds_file: speeds.json
+
+logging:
+  level: INFO
+  json: false
+  record_dir: runs
+  record_camera: true            # raw video to runs/<time>/camera.mp4, for replay and labeling
+
+# --- The car's camera (camera/model.py). Fitted on labeled real frames in Milestone 3. ---
+camera:
+  model: fisheye                 # the real lens is a wide fisheye
+  width_px: 1280                 # MEASURED: the RTSP stream is 1280x720
+  height_px: 720
+  fps: 25.0                      # MEASURED 2026-12-16 (the mp4 header's 30 is wrong)
+  # FITTED 2026-12-18 (milestone 5, python -m rc_autodrive.camera.fit) to 6 real start frames
+  # of board_1217: the projected side lines sit on the real ones, 3.5-3.7 px rms at 640x360.
+  height_m: 0.030                # lens above the board (fits gave 3.02-3.06 cm)
+  pitch_deg: -1.65               # looks slightly up: the horizon is a bit below mid-frame
+  hfov_deg: 100.0                # fits gave 96-107 deg with about the same error: lines only
+                                 # straight ahead cannot pin it down (needs frames in a bend)
+  forward_m: 0.0                 # ASSUMED
+  distortion: [0.0, 0.0, 0.0, 0.0]   # k1..k4 not separable from hfov with these frames
+
+# --- The painted lane on the board ---
+lane:
+  # Kfir, 2026-12-18: side lines 10.8-14 cm apart (varies along the board), dashes and
+  # gaps about 5 cm, line about 0.5 cm wide, side line 2-5 cm from the board edge.
+  half_width_m: 0.06             # start value; perception measures w at every stop
+  half_width_min_m: 0.05         # 10 cm apart
+  half_width_max_m: 0.075        # 15 cm apart (Kfir measured 11 to 13.5-14 cm on the board)
+  line_width_m: 0.005            # about half a cm (estimate)
+  dash_m: 0.05                   # about 5 cm
+  gap_m: 0.05                    # about 5 cm
+  edge_margin_m: 0.035           # 2-5 cm, side line to board edge
+
+# --- Stop-and-go cycle ---
+stepper:
+  latency_s: 0.75                # MEASURED 0.65-0.80 s command to visible motion
+  still_frames: 2
+  still_diff: 1.0
+  capture_frames: 3
+  presteer_s: 0.15
+  kick_pct: 15.0                 # MEASURED helpful 2026-12-17 (car turned 0.33-0.53 of plan, was 0.25-0.38)
+  kick_s: 0.35
+  step_max_m: 0.10
+  step_short_m: 0.06
+  creep_m: 0.03
+  max_creeps: 2
+  max_recaptures: 3
+  offset_max_m: 0.04
+  heading_max_deg: 45.0
+  min_radius_m: 0.10             # MEASURED: tightest board bends are r 10-11 cm
+  frames_agree_m: 0.01
+  move_agree_m: 0.03
+  offboard_ahead_m: 0.08
+
+# --- Simulator (python -m rc_autodrive --config config.center.yaml --backend sim) ---
+sim:
+  board: board_1217              # tracks/board_1217/board.yaml, traced from Kfir's photo
+
+# --- How the simulated car moves (milestone 3). The calibration run (milestone 4) replaces
+# the ASSUMED values with measured ones. ---
+simcar:
+  # MEASURED 2026-12-18 18:29 one-run calibration (runs/20261218_182945), fresh battery
+  # on the board; values marked ASSUMED were not measurable in that run.
+  command_delay_s: 0.27          # ASSUMED split of the MEASURED 0.64 s total
+  video_delay_s: 0.37
+  # MEASURED up to 34 %; above it ASSUMED: the 12-15 curve shifted down by the lower start
+  speed_curve: [[24, 0.06], [29, 0.15], [34, 0.20], [45, 0.40], [60, 0.55], [100, 0.76]]
+  breakaway_pct: 26.0            # MEASURED: 24 % moves it only sometimes, 29 % always
+  keep_rolling_pct: 18.0         # MEASURED
+  speed_tau_s: 0.10              # MEASURED 0.04-0.14 (noisy)
+  coast_decel_mps2: 1.4          # MEASURED
+  right_lock_radius_m: 0.15      # MEASURED 0.20 in 0.5 s moves (wheel still turning in): tighter
+  # MEASURED 2026-12-16 18:55 calibration drive (longer moves): [command % from center, share of full right lock]
+  steer_right: [[0, 0], [10, 0.21], [14, 0.29], [20, 0.39], [28, 0.55], [40, 0.68], [65, 0.95], [100, 1.0]]
+  steer_left: [[0, 0], [5, 0.04], [10, 0.08], [14, 0.10], [20, 0.20], [28, 0.38], [40, 0.65], [65, 0.81], [100, 0.80]]
+  pull_dps: -4.0                 # MEASURED -2.4 (12-18) and -9 (12-16): drifts right
+  pull_ref_mps: 0.10
+  steer_full_s: 0.15             # ASSUMED
+  speed_noise: 0.15              # MEASURED spread 0.8 is mostly odometry error; ASSUMED
+  steer_noise: 0.10
+  battery: 1.0
+  seed: 0
