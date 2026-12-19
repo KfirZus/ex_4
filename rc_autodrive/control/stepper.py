@@ -161,8 +161,11 @@ class StopAndGoPilot:
             self._ests.append(est)
             self.view.cand, self.view.est = cand, est
             if len(self._ests) >= self.st.capture_frames:
+                # plan on the next frame: one frame doing both the last look and the
+                # plan took 400-600 ms on the real car (runs 2026-12-19)
                 self._enter(Phase.PLAN)
-                cmd = self._plan(frame)
+        elif self.phase is Phase.PLAN:
+            cmd = self._plan(frame)
         elif self.phase is Phase.STEER:
             assert self._move is not None
             cmd = DriveCommand(self._move.steering, 0.0)

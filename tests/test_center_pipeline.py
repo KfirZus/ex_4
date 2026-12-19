@@ -18,7 +18,8 @@ from rc_autodrive.control.primitives import CarModel
 from rc_autodrive.control.stepper import StopAndGoPilot, driving_line
 from rc_autodrive.perception.birdseye import view_for
 from rc_autodrive.perception.candidates import find_candidates
-from rc_autodrive.perception.classify import Cls, LaneFinder, Level, _dist_to_polyline
+from rc_autodrive.perception.classify import (Cls, LaneFinder, Level, _clean_extension,
+                                              _dist_to_polyline, _trim_curl)
 from rc_autodrive.perception.fuse import fuse
 from rc_autodrive.sim.render import Effects, Renderer
 from rc_autodrive.sim.scenarios import Scenario, run, stop_and_go
@@ -160,3 +161,35 @@ def test_stop_and_go_drives_the_first_straight(world) -> None:
     assert res.off_board_at is None
     assert res.progress_m > 0.25
     assert res.max_offset_m < 0.02
+
+
+# -- real-car findings 2026-12-19 ----------------------------------------------------
+def test_followed_line_never_curls_into_a_loop() -> None:
+    """Real run, frame 2675: after a corner the march went round a 5 cm circle (350 deg)."""
+    k = 1 / 0.05
+    s = np.arange(0, 0.40, 0.01)
+    th = np.where(s < 0.10, 0.0, -(s - 0.10) * k)
+    x = np.cumsum(np.cos(th)) * 0.01
+    y = np.cumsum(np.sin(th)) * 0.01
+    pts, hd = _trim_curl(np.stack([x, y], 1), th, 0.06)
+    assert math.degrees(abs(hd[-1] - hd[0])) <= 150
+    assert len(pts) < len(s)
+    # a normal 90 deg board corner is kept whole
+    th2 = np.clip(-(s - 0.10) * k, -math.pi / 2, 0.0)
+    p2 = np.stack([np.cumsum(np.cos(th2)) * 0.01, np.cumsum(np.sin(th2)) * 0.01], 1)
+    assert len(_trim_curl(p2, th2, 0.06)[0]) == len(s)
+
+
+def test_side_line_shifted_into_a_sharp_corner_is_cut_where_it_folds() -> None:
+    """An L-shaped side line shifted 6 cm toward its inside folds back over itself."""
+    a = np.stack([np.arange(0, 0.20, 0.01), np.zeros(20)], 1)          # along +x
+    b = np.stack([np.full(20, 0.20), -np.arange(0, 0.20, 0.01)], 1)    # then -y (right)
+    line = np.vstack([a, b])
+    hd = np.concatenate([np.zeros(20), np.full(20, -math.pi / 2)])
+    nrm = np.stack([-np.sin(hd), np.cos(hd)], 1)
+    shifted = line - 0.06 * nrm                                          # toward the inside
+    mid = shifted[:5]
+    rest, _ = _clean_extension(mid, 0.0, shifted[5:], hd[5:], 0.06)
+    seg = np.diff(rest, axis=0)
+    along = seg[:, 0] * np.cos(hd[6:6 + len(seg)]) + seg[:, 1] * np.sin(hd[6:6 + len(seg)])
+    assert np.all(along > 0)                                             # no backward piece

@@ -157,6 +157,27 @@ def test_recorder_writes_meta_and_pilot_time(tmp_path: Path) -> None:
     assert rows[0]["pilot_ms"] == "2.50"
 
 
+def test_recorder_logs_what_the_pilot_saw_and_why_it_stopped(tmp_path: Path) -> None:
+    """The 2026-12-19 audit had to recompute perception offline: the log had no phase,
+    level, offset or trip reason."""
+    from types import SimpleNamespace as NS
+    rec = CsvRecorder(tmp_path)
+    rec.write(frame=7, wheel=80, speed=0, mode="stopped", frame_age_ms=3, proc_ms=4,
+              line_found=True, pilot_ms=480,
+              debug={"phase": 1.0, "level": 5.0, "offset_cm": -2.5, "heading_deg": 17.0,
+                     "stops": 12.0}, trip="control loop stalled")
+    move = NS(steering=80.0, throttle=31.0, hold_s=0.4, distance_m=0.1, curvature=-5.0)
+    stop = NS(index=12, level=NS(name="FULL"), offset_m=-0.025, heading_deg=17.0, w=0.06,
+              move=move, target=(0.1, -0.02), cycle_s=1.9, reasons=["a", "b"])
+    rec.write_stop(stop, 7)
+    rec.close()
+    row = list(csv.DictReader(rec.path.open()))[0]
+    assert (row["phase"], row["level"], row["offset_cm"], row["trip"]) == \
+        ("1.00", "5.00", "-2.50", "control loop stalled")
+    srow = list(csv.DictReader((rec.run_dir / "stops.csv").open()))[0]
+    assert srow["level"] == "FULL" and srow["steering"] == "80.0" and srow["reasons"] == "a | b"
+
+
 # -- the center-line profile and its checks -------------------------------------
 def test_center_profile_loads() -> None:
     cfg = load_config(ROOT / "config.center.yaml")

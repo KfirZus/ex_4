@@ -31,6 +31,7 @@ class CommandSender:
         self._command = DriveCommand.neutral()
         self._latched = True  # start latched: the car stays still until G (FR-25)
         self._last_beat = time.monotonic()
+        self._still_since = time.monotonic()   # since when the throttle has been 0
         self._running = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -48,6 +49,20 @@ class CommandSender:
         with self._lock:
             return self._last_beat
 
+    @property
+    def still_since(self) -> float:
+        """Since when the command going to the car has had zero throttle (monotonic s)."""
+        with self._lock:
+            return self._still_since
+
+    def _note(self, command: DriveCommand) -> None:
+        # caller holds the lock; ``command`` is what goes to the car from now on
+        moving = command.speed > 0 and not self._latched
+        if moving:
+            self._still_since = float("inf")
+        elif self._still_since == float("inf"):
+            self._still_since = time.monotonic()
+
     def current(self) -> DriveCommand:
         """The command actually going to the car right now."""
         with self._lock:
@@ -57,18 +72,21 @@ class CommandSender:
         """Called by the control loop. Ignored (kept neutral) while latched."""
         with self._lock:
             self._command = command
+            self._note(command)
 
     def latch_neutral(self) -> None:
         """Force stop-and-center until ``release``. Safe to call from any thread."""
         with self._lock:
             self._latched = True
             self._command = DriveCommand.neutral()
+            self._note(self._command)
 
     def release(self) -> None:
         """Operator re-arm (G key). The next command still comes from the loop."""
         with self._lock:
             self._command = DriveCommand.neutral()
             self._latched = False
+            self._note(self._command)
 
     def stop_burst(self) -> None:
         """Send stop-and-center several times in a row (SRS FR-30, NFR-6).

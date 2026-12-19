@@ -146,10 +146,15 @@ class ControlLoop:
                     frame=frame.index, wheel=sent.steering, speed=sent.speed,
                     mode=race.mode.value, frame_age_ms=age_s * 1000.0,
                     proc_ms=proc_ms, pilot_ms=pilot_ms, line_found=out.line_found,
+                    debug=out.debug, trip=self._trip_text(),
                 )
             with self._lock:
                 self._status = LoopStatus(frame, sent, out, age_s * 1000.0, proc_ms,
                                           processed, skipped)
+
+    def _trip_text(self) -> str:
+        reason = self._watchdog.tripped
+        return "" if reason is None else reason.value
 
     def _decide(self, frame: Frame, race: RaceSnapshot) -> PilotOutput:
         """The pilot's decision; a crash in it stops the car instead of the loop thread.

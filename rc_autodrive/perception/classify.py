@@ -113,6 +113,7 @@ class LaneFinder:
         self.eye = eye
         self.lane = lane
         self.ws = np.arange(lane.half_width_min_m, lane.half_width_max_m + 1e-9, 0.005)
+        self._flat: dict[tuple[int, int], tuple] = {}
 
     # -- evidence ------------------------------------------------------------------------
     def _evidence(self, cand: Candidates) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
@@ -125,13 +126,24 @@ class LaneFinder:
 
     def _sample(self, ev: npt.NDArray[np.float32], seen: npt.NDArray[np.bool_],
                 x: FloatArray, y: FloatArray) -> tuple[FloatArray, FloatArray]:
+        """Evidence and visibility at points (x, y): 0 outside the grid or where unseen.
+        (Flat lookups into cached copies with a zero cell for 'outside': this runs some
+        thousand times per frame.)"""
         rows, cols = ev.shape
-        r = np.rint((self.eye.x_far - x) / self.eye.res).astype(np.int64)
-        c = np.rint((self.eye.y_half - y) / self.eye.res).astype(np.int64)
-        inside = (r >= 0) & (r < rows) & (c >= 0) & (c < cols)
-        rc, cc = np.clip(r, 0, rows - 1), np.clip(c, 0, cols - 1)
-        vis = inside & seen[rc, cc]
-        return np.where(vis, ev[rc, cc], 0.0), vis.astype(np.float64)
+        key = (id(ev), id(seen))
+        hit = self._flat.get(key)
+        if hit is None or hit[0] is not ev or hit[1] is not seen:
+            vis = seen.ravel()
+            hit = (ev, seen, np.append(np.where(vis, ev.ravel(), 0.0), 0.0),
+                   np.append(vis.astype(np.float64), 0.0))
+            self._flat[key] = hit          # keeps ev / seen alive, so ids are not reused
+        flat = hit[2:]
+        r = np.rint((self.eye.x_far - x) * (1.0 / self.eye.res)).astype(np.int64)
+        c = np.rint((self.eye.y_half - y) * (1.0 / self.eye.res)).astype(np.int64)
+        idx = r * cols + c
+        out = (r < 0) | (r >= rows) | (c < 0) | (c >= cols)
+        idx[out] = rows * cols
+        return flat[0][idx], flat[1][idx]
 
     def _score(self, ev, seen, y0, th0, k, w, s, x0, mid_weight=1.0, dashed=False):
         x, y, th = _arc(y0, th0, k, s, x0)
@@ -250,7 +262,9 @@ class LaneFinder:
                 overlap = _dist_to_polyline(cand[: j + 1], mid)
                 if float(np.median(overlap)) > 0.008:
                     continue
-                rest, rhd = cand[j + 1:], lhd[j + 1:]
+                rest, rhd = _clean_extension(mid, hd[-1], cand[j + 1:], lhd[j + 1:], w)
+                if len(rest) == 0:
+                    continue
                 gain = _plen(np.vstack([mid[-1:], rest]))
                 if gain > 0.02 and (best is None or gain > best[2]):
                     best = (rest, rhd, gain)
@@ -293,7 +307,7 @@ class LaneFinder:
         if misses:
             keep = max(1, len(pts) - misses)
             pts, hd = pts[:keep], hd[:keep]
-        return np.vstack(pts), np.concatenate(hd)
+        return _trim_curl(np.vstack(pts), np.concatenate(hd), w)
 
     def _path_score(self, ev, seen, mid: FloatArray, hd: FloatArray, w: float) -> float:
         """Evidence for a whole middle line: the line itself (dashed), both sides at +-w,
@@ -423,6 +437,63 @@ def _at_x(path: FloatArray, x: float) -> tuple[float | None, float | None]:
     j = max(i, 1)
     d = path[j] - path[j - 1]
     return float(path[i, 1]), float(math.atan2(d[1], d[0]))
+
+
+def _trim_curl(pts: FloatArray, hd: FloatArray, w: float, max_turn_deg: float = 150.0
+               ) -> tuple[FloatArray, FloatArray]:
+    """Cut a followed line where it curls: once it has turned more than ``max_turn_deg``
+    in all, or comes back near its own earlier part. A board corner turns ~90 deg in view;
+    on the real car (2026-12-19, frame 2675) the march went round a 5 cm circle for 350
+    deg after a corner, which planned a loop."""
+    n = len(pts)
+    if n < 3:
+        return pts, hd
+    keep = n
+    turn = np.abs(np.unwrap(hd) - hd[0])
+    over = np.nonzero(turn > math.radians(max_turn_deg))[0]
+    if len(over):
+        keep = int(over[0])
+    s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+    for i in range(2, keep):
+        early = pts[s < s[i] - 2.5 * w]
+        if len(early) > 1 and float(_dist_to_polyline(pts[i:i + 1], early)[0]) < 0.8 * w:
+            keep = i
+            break
+    keep = max(keep, 2)
+    return pts[:keep], hd[:keep]
+
+
+def _clean_extension(mid: FloatArray, start_hd: float, rest: FloatArray, rhd: FloatArray,
+                     w: float, max_turn_deg: float = 100.0) -> tuple[FloatArray, FloatArray]:
+    """The part of a side line, shifted by the half width, that can carry the middle on.
+
+    A side line shifted toward the inside of a corner sharper than the half width folds
+    back over itself (real run 2026-12-19, frame 2675: the middle curled into a loop).
+    Cut it where it folds (it runs against the side line's own direction), where it has
+    turned more than ``max_turn_deg`` from where the middle ended, or where it comes back
+    near the middle it continues."""
+    if len(rest) == 0:
+        return rest, rhd
+    n = len(rest)
+    keep = n
+    seg = np.diff(np.vstack([rest[:1], rest]), axis=0)[1:]           # n-1 segments
+    if len(seg):
+        along = seg[:, 0] * np.cos(rhd[1:]) + seg[:, 1] * np.sin(rhd[1:])
+        back = np.nonzero(along <= 0.0)[0]
+        if len(back):
+            keep = min(keep, int(back[0]) + 1)
+    turn = np.abs(np.unwrap(np.concatenate([[start_hd], rhd]))[1:] - start_hd)
+    over = np.nonzero(turn > math.radians(max_turn_deg))[0]
+    if len(over):
+        keep = min(keep, int(over[0]))
+    s_mid = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(mid, axis=0).T))])
+    early = mid[s_mid < s_mid[-1] - 2.0 * w]                         # not the end it joins
+    if len(early) > 1:
+        near = _dist_to_polyline(rest[:keep], early) < 0.8 * w
+        hits = np.nonzero(near)[0]
+        if len(hits):
+            keep = min(keep, int(hits[0]))
+    return rest[:keep], rhd[:keep]
 
 
 def _dist_to_polyline(p: FloatArray, line: FloatArray) -> FloatArray:

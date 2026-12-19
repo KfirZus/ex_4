@@ -55,9 +55,35 @@ class App:
         set_recording = getattr(self.camera, "set_recording", None)
         if cfg.logging.record_camera and callable(set_recording):
             set_recording(self.recorder.run_dir / "camera.mp4")
+        self._hook_stop_log(pilot)
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)
+
+    def _hook_stop_log(self, pilot: Pilot) -> None:
+        """Stop-and-go: one stops.csv row per stop, and the driver view at each stop as
+        runs/<t>/stops/stop_NNNN.jpg (what it saw, labels, the planned move)."""
+        if not hasattr(pilot, "on_stop") or not hasattr(pilot, "view"):
+            return
+        prev = pilot.on_stop
+        folder = self.recorder.run_dir / "stops"
+
+        def hook(rec, fused, frame) -> None:
+            if prev:
+                prev(rec, fused, frame)
+            try:
+                self.recorder.write_stop(rec, frame.index)
+                if self.cfg.logging.record_stop_views:
+                    import cv2
+
+                    from rc_autodrive.ui.driver_view import render_view
+                    folder.mkdir(exist_ok=True)
+                    img = render_view(frame.image, pilot.view, self.cfg)
+                    cv2.imwrite(str(folder / f"stop_{rec.index:04d}.jpg"), img,
+                                [cv2.IMWRITE_JPEG_QUALITY, 80])
+            except Exception:   # logging must never stop the car
+                log.exception("stop log failed")
+        pilot.on_stop = hook
 
     def _on_trip(self, reason: TripReason) -> None:
         self.race.set_mode(Mode.STOPPED)

@@ -123,7 +123,7 @@ class Watchdog:
         reason: TripReason | None = None
         frame = self._frames.latest()
         frame_t = frame.arrived_at if frame is not None else armed_at
-        if now - last_pet > self._cfg.loop_stall_timeout_s:
+        if now - last_pet > self._stall_limit(now):
             reason = TripReason.LOOP_STALL
         elif now - max(frame_t, armed_at) > self._cfg.frame_timeout_s:
             reason = TripReason.FRAME_TIMEOUT
@@ -132,6 +132,16 @@ class Watchdog:
         if reason is not None:
             self.trip(reason)
         return reason
+
+    def _stall_limit(self, now: float) -> float:
+        """How long the loop may go quiet. Short while the car may be moving; longer
+        once zero throttle has been going out for a while (the car has coasted to a
+        stop), when a slow frame (the stop-and-go pilot looking at its still frames)
+        cannot move it anywhere. The heartbeat keeps sending that zero throttle."""
+        c = self._cfg
+        if now - self._sender.still_since >= c.still_after_s:
+            return max(c.loop_stall_timeout_s, c.still_stall_timeout_s)
+        return c.loop_stall_timeout_s
 
     def start(self) -> None:
         self._running.set()

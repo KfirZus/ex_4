@@ -66,6 +66,8 @@ class TimingConfig:
 class SafetyConfig:
     watchdog_hz: float = 50.0
     loop_stall_timeout_s: float = 0.30
+    still_stall_timeout_s: float = 1.0   # the loop may take this long once the car stands still
+    still_after_s: float = 0.6           # zero throttle this long = standing still (coast + margin)
     frame_timeout_s: float = 1.0
     stop_burst_count: int = 10
     stop_burst_interval_s: float = 0.02
@@ -86,6 +88,7 @@ class LoggingConfig:
     json: bool = False
     record_dir: str = "runs"
     record_camera: bool = False    # udp backend: raw video to runs/<time>/camera.mp4 for replay
+    record_stop_views: bool = True  # stop-and-go: the driver view at each stop, runs/<time>/stops/
 
 
 @dataclass(frozen=True)
@@ -403,6 +406,8 @@ def validate(cfg: AppConfig) -> None:
         raise ConfigError("stop burst must finish within 0.5 s (SRS NFR-6)")
     if s.loop_stall_timeout_s <= 0 or s.frame_timeout_s <= 0:
         raise ConfigError("safety timeouts must be positive")
+    if not 0 < s.still_stall_timeout_s <= 2.0 or s.still_after_s < 0.3:
+        raise ConfigError("safety: still_stall_timeout_s must be 0..2 s and still_after_s >= 0.3 s")
     for name in ("straight_speed", "turn_speed"):
         if not 0 <= getattr(r, name) <= 100:
             raise ConfigError(f"race.{name} must be 0..100 %")
