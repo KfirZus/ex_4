@@ -85,6 +85,18 @@ pilot:
   lost_stop_s: 1.0               # line lost this long -> stop (FR-13)
   latency_s: 0.15                # end-to-end latency, measure it (FR-46)
   lookahead_margin_m: 0.20       # added to speed x latency (FR-47)
+  line_polarity: bright          # bright: white lines on a dark road; dark: black marker on white paper
+  # --- race pilot (docs/race_pilot.md); every key and its default is in rc_autodrive/config.py ---
+  mode: race                     # race | lane (the PD pilot above)
+  steering: mpc                  # mpc | lqr | pursuit
+  edge_fallback: true            # dashed line lost: steer by a solid edge line
+  lane_half_width_m: 0.22        # dashed line to edge line, start value (learned while driving)
+  a_lat_mps2: 2.0                # speed planning: sideways acceleration allowed in bends
+  a_acc_mps2: 2.0                # how fast the car speeds up
+  a_dec_mps2: 2.0                # how fast it slows with the throttle off (no brake)
+  map_enabled: true              # learn the track on lap 1, plan speed past the camera's view
+  raceline: false                # minimum-curvature line (off: the dashed line must stay in view)
+  speed_observer: true           # measure real speed per throttle % from the camera (battery)
 
 # --- 3D simulator (SRS section 8) ---
 sim:
@@ -108,3 +120,13 @@ sim:
   jpeg_quality: 70               # 0 = off
   shake_deg: 0.4                 # small camera pitch shake (SIM-7)
   floor_texture_noise: 6.0
+  # the real car is not the model (benchmark --randomize draws these at random):
+  real_speed_factor: 1.0         # sim car speed / pilot's model (battery)
+  real_steer_left: 1.0           # steering lock / model, per side
+  real_steer_right: 1.0
+  video_jitter_s: 0.0            # extra video delay 0..this per frame
+  frame_drop: 0.0                # chance a frame is lost
+  light: 1.0                     # exposure
+  camera_pitch_offset_deg: 0.0   # real camera tilt minus the modelled one
+  camera_height_scale: 1.0
+  missing_center: [0.0, 0.0]     # (start m, length m) of center line rubbed off

@@ -1,6 +1,7 @@
 """Overlay: the lane center in yellow plus wheel % and speed (SRS REC-1).
 
-Also draws both ROIs, the near and far points and the frame center, so a
+Also draws both ROIs, the near and far points, the solid edge lines
+(magenta) and the frame center, so a
 student can see what the car "sees" (NFR-9). Works on any frame: simulator,
 recorded FPV video or the live car.
 """
@@ -19,6 +20,7 @@ GREEN = (0, 220, 0)
 RED = (0, 0, 255)
 CYAN = (255, 200, 0)
 GRAY = (160, 160, 160)
+MAGENTA = (255, 0, 255)
 
 
 def draw_overlay(image: npt.NDArray[np.uint8], geo: LaneGeometry | None,
@@ -41,6 +43,10 @@ def draw_overlay(image: npt.NDArray[np.uint8], geo: LaneGeometry | None,
             xs = np.polyval(geo.coeffs, ys)
             pts = np.stack([xs * scale, ys * scale], axis=1).round().astype(np.int32)
             cv2.polylines(out, [pts], False, YELLOW, 3, cv2.LINE_AA)
+        for edge in (geo.left_edge, geo.right_edge):      # the solid edge lines, in magenta
+            if len(edge) >= 2:
+                pts = (edge * scale).round().astype(np.int32)
+                cv2.polylines(out, [pts], False, MAGENTA, 2, cv2.LINE_AA)
         if geo.near is not None:
             cv2.circle(out, p(*geo.near), 6, GREEN, -1, cv2.LINE_AA)
         if geo.far is not None:

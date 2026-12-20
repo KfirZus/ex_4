@@ -30,6 +30,20 @@ Keys (click the video window first): **G** start race, **X** emergency stop,
 All tuning values are in [`config.yaml`](config.yaml). Each run writes a CSV
 log to `runs/<date_time>/log.csv`.
 
+## Race pilot (branch `race-control-planning`)
+
+`pilot.mode: race` (the default in `config.yaml`) drives with a model-based
+pilot: MPC / LQR / speed-scaled pure pursuit steering (`pilot.steering`), a
+speed profile that brakes before bends, a map of the track learned on lap 1,
+a camera-based speed measurement, and steering by the solid edge lines when
+the dashed line is lost. `pilot.mode: lane` is the original PD pilot. Design,
+results and the measurements the simulator needs: [docs/race_pilot.md](docs/race_pilot.md).
+
+```bash
+python -m rc_autodrive.sim.benchmark --track oval --track default
+python -m rc_autodrive.sim.benchmark --randomize 12 --duration 40   # cars unlike the model
+```
+
 ## Tests
 
 ```bash
@@ -41,4 +55,5 @@ pytest
 
 - [3D simulator](docs/simulator.md): how it works, how to match it to the real car, results
 - [Architecture and gap analysis](docs/architecture.md): hardware, assumed defaults, structure, threads
+- [Race pilot](docs/race_pilot.md): steering laws, speed planning, track map, edge fallback, robustness
 - SRS and SOW: kept as project docs (links in the PR description)

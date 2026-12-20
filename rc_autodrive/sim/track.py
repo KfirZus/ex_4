@@ -101,6 +101,9 @@ class Track:
         lw = max(1, round(cfg.line_width_m / TEXTURE_M_PER_PX))
         period = cfg.dash_m + cfg.gap_m
         on = (s % period) < cfg.dash_m
+        gap0, gap_len = cfg.missing_center
+        if gap_len > 0:                       # a stretch where the center line is rubbed off
+            on &= ~(((s - gap0) % length) < gap_len)
         pts = to_px(center)
         start = None
         for i in range(len(center) + 1):

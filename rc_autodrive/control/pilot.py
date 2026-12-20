@@ -13,6 +13,7 @@ from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame
 
 if TYPE_CHECKING:
+    from rc_autodrive.config import CameraConfig, CarConfig, PilotConfig
     from rc_autodrive.perception.lane import LaneGeometry
 
 
@@ -33,3 +34,12 @@ class HoldPilot:
 
     def decide(self, frame: Frame, race: RaceSnapshot) -> PilotOutput:
         return PilotOutput(DriveCommand.neutral(), line_found=False)
+
+
+def make_pilot(pilot_cfg: "PilotConfig", cam: "CameraConfig", car: "CarConfig") -> Pilot:
+    """The pilot ``pilot.mode`` asks for: ``race`` (RacePilot) or ``lane`` (the PD LanePilot)."""
+    if pilot_cfg.mode == "lane":
+        from rc_autodrive.control.lane_pilot import LanePilot
+        return LanePilot(pilot_cfg, cam, car)
+    from rc_autodrive.control.race_pilot import RacePilot
+    return RacePilot(pilot_cfg, cam, car)

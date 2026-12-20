@@ -127,6 +127,53 @@ class PilotConfig:
     lost_stop_s: float = 1.0
     latency_s: float = 0.15
     lookahead_margin_m: float = 0.20
+    # -- lines (both pilots) --
+    line_polarity: str = "bright"        # bright: lines brighter than the floor; dark: black on white
+    track_edges: bool = True             # also follow the solid edge lines
+    center_needs_gaps: bool = True       # a long line with no gap is an edge, not the center line
+    edge_min_sep_px: int = 12            # an edge is at least this far from the center line
+    edge_max_gap_rows: int = 4           # an edge is solid: no gap longer than this (x2 rows)
+    edge_min_span: float = 0.15          # ...and spans this much of the frame height
+    # -- race pilot (control/race_pilot.py) --
+    mode: str = "race"                   # race: path + planned speed + steering law; lane: the PD pilot
+    steering: str = "mpc"                # pursuit | lqr | mpc
+    max_view_m: float = 2.5              # floor points farther than this are not trusted
+    edge_fallback: bool = True           # center line lost: steer by an edge line
+    edge_max_jump_m: float = 0.08        # ...one whose lane center is within this of where the car was
+    lane_half_width_m: float = 0.22      # center line to edge line (learned while driving)
+    pp_l0_m: float = 0.25                # pure pursuit look-ahead: l0 + kv * v ...
+    pp_kv_s: float = 0.35
+    pp_min_m: float = 0.25               # ...within [min, max]
+    pp_max_m: float = 0.9
+    lqr_q_lat: float = 60.0              # LQR / MPC weights: lateral error (m)...
+    lqr_q_head: float = 6.0              # ...heading error (rad)...
+    lqr_r: float = 0.02                  # ...and curvature away from the path's (1/m)
+    lqr_preview_s: float = 0.10          # feedforward: path curvature this far ahead
+    lqr_min_speed_mps: float = 0.10
+    mpc_steps: int = 12                  # MPC horizon, control steps (x frame period)
+    mpc_r_rate: float = 0.01             # MPC penalty on changing the curvature
+    mpc_iters: int = 30
+    speed_observer: bool = True          # measure the real speed per throttle % from the camera
+    observer_max_kappa: float = 0.6      # ...only while driving straighter than this (1/m)
+    a_lat_mps2: float = 2.0              # speed planning: sideways acceleration in bends
+    a_acc_mps2: float = 2.0              # how fast the car gains speed
+    a_dec_mps2: float = 2.0              # how fast it loses speed with the throttle off
+    map_enabled: bool = True             # learn the track on lap 1 (track_map.py)
+    map_ds_m: float = 0.02
+    map_min_lap_m: float = 3.0           # a lap is at least this long
+    map_match_m: float = 1.2             # stretch of curvature matched to close / localize
+    map_smooth_m: float = 0.3            # driven curvature averaged over this before matching
+    map_close_corr: float = 0.9
+    map_turn_tol: float = 0.6            # a closed lap turns 360 deg within this fraction
+    map_confirm_frac: float = 0.3        # ...and keeps repeating for this part of a lap
+    map_rematch_m: float = 0.25
+    map_search_m: float = 0.6            # localization searches this far around the guess
+    map_min_match: float = 0.6
+    map_horizon_m: float = 2.0           # with a map, plan speed this far past the view
+    raceline: bool = False               # drive the minimum-curvature line within the lane (see README)
+    raceline_margin_m: float = 0.10      # keep the car's center this far inside the edge...
+    raceline_max_m: float = 0.05         # ...and this close to the dashed line, which must stay in view
+    raceline_ds_m: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -153,6 +200,16 @@ class SimConfig:
     jpeg_quality: int = 70
     shake_deg: float = 0.4
     floor_texture_noise: float = 6.0
+    # -- the real car is not the model: robustness knobs (DonkeyCar-style sim tests) --
+    real_speed_factor: float = 1.0       # sim car speed / the pilot's model (battery: 0.5..4)
+    real_steer_left: float = 1.0         # sim steering lock / the model's, per side
+    real_steer_right: float = 1.0
+    video_jitter_s: float = 0.0          # extra video delay, uniform 0..this, per frame
+    frame_drop: float = 0.0              # chance a frame never arrives
+    light: float = 1.0                   # brightness of the scene (exposure)
+    camera_pitch_offset_deg: float = 0.0  # the real camera is tilted this much more than the model says
+    camera_height_scale: float = 1.0
+    missing_center: tuple[float, float] = (0.0, 0.0)  # (start m along the lap, length m) of center line rubbed off
 
 
 @dataclass(frozen=True)
@@ -182,7 +239,7 @@ def _section(cls: type, raw: Any, name: str) -> Any:
         raise ConfigError(f"unknown key(s) in '{name}': {sorted(unknown)}")
     values = dict(raw)
     for key in ("checksum_inputs", "processing_size", "near_roi", "floor_bgr",
-                "line_bgr", "boundary_bgr", "wall_bgr"):
+                "line_bgr", "boundary_bgr", "wall_bgr", "missing_center"):
         if key in values:
             values[key] = tuple(values[key])
     return cls(**values)
@@ -213,8 +270,17 @@ def validate(cfg: AppConfig) -> None:
     for name in ("straight_speed", "turn_speed"):
         if not 0 <= getattr(r, name) <= 100:
             raise ConfigError(f"race.{name} must be 0..100 %")
-    if not 0.0 < cfg.camera.pitch_deg < 89.0 or cfg.camera.height_m <= 0:
-        raise ConfigError("camera: need 0 < pitch_deg < 89 and height_m > 0")
+    if not 0.0 <= cfg.camera.pitch_deg < 89.0 or cfg.camera.height_m <= 0:
+        raise ConfigError("camera: need 0 <= pitch_deg < 89 and height_m > 0")
+    pl = cfg.pilot
+    if pl.line_polarity not in ("bright", "dark"):
+        raise ConfigError("pilot.line_polarity must be bright or dark")
+    if pl.mode not in ("race", "lane"):
+        raise ConfigError("pilot.mode must be race or lane")
+    if pl.steering not in ("pursuit", "lqr", "mpc"):
+        raise ConfigError("pilot.steering must be pursuit, lqr or mpc")
+    if min(pl.a_lat_mps2, pl.a_acc_mps2, pl.a_dec_mps2) <= 0:
+        raise ConfigError("pilot accelerations must be positive")
     if not 0.0 <= cfg.pilot.near_roi[0] < cfg.pilot.near_roi[1] <= 1.0:
         raise ConfigError("pilot.near_roi must be (top, bottom) fractions, top < bottom")
     if cfg.sim.supersample < 1:

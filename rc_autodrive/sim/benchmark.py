@@ -19,9 +19,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from rc_autodrive.config import AppConfig, load_config
-from rc_autodrive.control.lane_pilot import LanePilot
+from rc_autodrive.control.pilot import make_pilot
 from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame, Mode
 from rc_autodrive.sim.world import Score, SimWorld
@@ -44,9 +45,9 @@ class BenchResult:
 
 
 def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
-        stop_on_exit: bool = False) -> BenchResult:
+        stop_on_exit: bool = False, seed: int = 0) -> BenchResult:
     world = SimWorld(cfg)
-    pilot = LanePilot(cfg.pilot, cfg.camera, cfg.car)
+    pilot = make_pilot(cfg.pilot, cfg.camera, cfg.car)
     race = RaceSnapshot(Mode.AUTO, duration_s, cfg.race.straight_speed, cfg.race.turn_speed)
     fps, phys = cfg.sim.fps, cfg.sim.physics_hz
     dt = 1.0 / phys
@@ -68,11 +69,14 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
 
     index = 0
     command = DriveCommand.neutral()
+    rng = np.random.default_rng(seed)
     try:
         while world.time_s < duration_s:
             image = world.render()
-            in_flight.append((world.time_s + cfg.sim.video_delay_s,
-                              Frame(image, index, world.time_s + cfg.sim.video_delay_s)))
+            if rng.random() >= cfg.sim.frame_drop:
+                due = world.time_s + cfg.sim.video_delay_s + rng.uniform(0.0, cfg.sim.video_jitter_s)
+                due = max(due, in_flight[-1][0] if in_flight else 0.0)   # frames stay in order
+                in_flight.append((due, Frame(image, index, due)))
             index += 1
             while in_flight and in_flight[0][0] <= world.time_s + 1e-9:
                 _, frame = in_flight.popleft()
@@ -99,15 +103,55 @@ def run(cfg: AppConfig, duration_s: float = 60.0, video_dir: Path | None = None,
     return BenchResult(cfg.sim.track, world.score, index, video_dir)
 
 
+# How far the real car may differ from the model (DonkeyCar-style robustness test:
+# the Donkey simulator adds artificial latency; sim-to-real work randomizes the
+# dynamics and the image too). Each run draws one value from each range.
+RANDOM_RANGES: dict[str, tuple[float, float]] = {
+    "real_speed_factor": (0.6, 1.6),       # battery full / tired
+    "real_steer_left": (0.8, 1.2),         # steering lock, each side on its own
+    "real_steer_right": (0.8, 1.2),
+    "video_jitter_s": (0.0, 0.08),         # WiFi video delay that varies frame to frame
+    "frame_drop": (0.0, 0.1),
+    "light": (0.7, 1.25),                  # exposure
+    "camera_pitch_offset_deg": (-2.0, 2.0),
+    "camera_height_scale": (0.9, 1.1),
+}
+
+
+def randomized(cfg: AppConfig, runs: int, duration_s: float, seed: int = 0,
+               ) -> list[tuple[dict[str, float], BenchResult]]:
+    """Drive ``runs`` cars that each differ from the model in a random way."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for i in range(runs):
+        params = {k: float(rng.uniform(lo, hi)) for k, (lo, hi) in RANDOM_RANGES.items()}
+        run_cfg = replace(cfg, sim=replace(cfg.sim, **params))
+        out.append((params, run(run_cfg, duration_s, stop_on_exit=True, seed=seed + i)))
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Simulator benchmark (SRS BEN-1)")
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--track", action="append", help="track name or .yaml (repeatable)")
     ap.add_argument("--duration", type=float, default=60.0)
     ap.add_argument("--video", action="store_true", help="save original + overlay video and CSV")
+    ap.add_argument("--randomize", type=int, default=0, metavar="N",
+                    help="N runs, each with a car that differs from the model (speed, steering, "
+                         "delay jitter, dropped frames, light, camera tilt): how robust is the pilot")
     args = ap.parse_args(argv)
     base = load_config(args.config)
     tracks = args.track or [base.sim.track]
+    if args.randomize:
+        for name in tracks:
+            cfg = replace(base, sim=replace(base.sim, track=name))
+            results = randomized(cfg, args.randomize, args.duration)
+            for params, res in results:
+                ok = "ok " if res.score.out_of_lane_s == 0 and res.score.time_s >= args.duration - 0.1 else "OFF"
+                print(ok, res.row(), " ".join(f"{k}={v:.2f}" for k, v in params.items()))
+            passed = sum(r.score.out_of_lane_s == 0 and r.score.time_s >= args.duration - 0.1 for _, r in results)
+            print(f"{name}: {passed}/{len(results)} stayed on the track for {args.duration:.0f} s")
+        return 0
     for name in tracks:
         cfg = replace(base, sim=replace(base.sim, track=name))
         out_dir = Path(base.logging.record_dir) / f"bench_{time.strftime('%Y%m%d_%H%M%S')}_{Path(name).stem}" if args.video else None

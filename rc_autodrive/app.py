@@ -12,9 +12,8 @@ import time
 from dataclasses import dataclass
 
 from rc_autodrive.config import AppConfig
-from rc_autodrive.control.lane_pilot import LanePilot
 from rc_autodrive.control.loop import ControlLoop
-from rc_autodrive.control.pilot import Pilot
+from rc_autodrive.control.pilot import Pilot, make_pilot
 from rc_autodrive.control.race import RaceState
 from rc_autodrive.hal import create_backend
 from rc_autodrive.models import STEERING_STRAIGHT, DriveCommand, Mode
@@ -44,7 +43,7 @@ class App:
         self.sender = CommandSender(self.drive, cfg.timing.heartbeat_hz, cfg.safety)
         self.watchdog = Watchdog(cfg.safety, self.sender, self.camera.buffer, self._on_trip)
         self.recorder = CsvRecorder(cfg.logging.record_dir)
-        pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        pilot = pilot or make_pilot(cfg.pilot, cfg.camera, cfg.car)
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)

@@ -9,7 +9,7 @@ benchmarks (SRS SIM-13). Video and command delays model the WiFi link
 from __future__ import annotations
 
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -47,7 +47,13 @@ class SimWorld:
         self.track = track or Track.build(cfg.sim)
         x, y, yaw = self.track.start_pose()
         self.car = BicycleCar(cfg.car, x, y, yaw)
-        self.camera = FpvCamera(cfg.camera, cfg.sim, cfg.timing.processing_size, seed)
+        sim = cfg.sim
+        self.car.speed_factor = sim.real_speed_factor
+        self.car.left_factor, self.car.right_factor = sim.real_steer_left, sim.real_steer_right
+        # The sim camera may sit differently from what the pilot's camera model assumes.
+        cam = replace(cfg.camera, pitch_deg=cfg.camera.pitch_deg + sim.camera_pitch_offset_deg,
+                      height_m=cfg.camera.height_m * sim.camera_height_scale)
+        self.camera = FpvCamera(cam, sim, cfg.timing.processing_size, seed)
         self.time_s = 0.0
         self.score = Score(lap_times=[])
         self._commands: collections.deque[tuple[float, DriveCommand]] = collections.deque()
@@ -95,7 +101,7 @@ class SimWorld:
 
     def render(self) -> npt.NDArray[np.uint8]:
         st = self.car.state
-        return self.camera.render(self.track, st.x, st.y, st.yaw)
+        return self.camera.render(self.track, st.x, st.y, st.yaw, self.cfg.sim.light)
 
     @property
     def out_of_lane(self) -> bool:
