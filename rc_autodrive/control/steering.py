@@ -155,6 +155,8 @@ def mpc(path: LocalPath, v: float, dt: float, cfg: PilotConfig, k_lim: float, k_
     """
     n = cfg.mpc_steps
     v = max(v, cfg.lqr_min_speed_mps)
+    if cfg.mpc_horizon_m > 0:          # a slow car: stretch the steps to cover the horizon
+        dt = max(dt, cfg.mpc_horizon_m / (n * v))
     e_y, e_psi, i = path.errors()
     kap = path.kappa
     idx = np.minimum(len(kap) - 1, i + np.round(v * dt * np.arange(n) / path.ds).astype(int))

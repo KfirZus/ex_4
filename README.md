@@ -39,7 +39,12 @@ a camera-based speed measurement, and steering by the solid edge lines when
 the dashed line is lost. `pilot.mode: lane` is the original PD pilot. Design,
 results and the measurements the simulator needs: [docs/race_pilot.md](docs/race_pilot.md).
 
+**Real car (WLtoys 6401 on the paper boards): use `--config config.paper.yaml`.**
+`config.yaml` is the generic simulator car.
+
 ```bash
+py -m rc_autodrive --config config.paper.yaml --backend udp          # real car
+python -m rc_autodrive.sim.benchmark --config config.paper.yaml     # the same profile in the sim
 python -m rc_autodrive.sim.benchmark --track oval --track default
 python -m rc_autodrive.sim.benchmark --randomize 12 --duration 40   # cars unlike the model
 ```

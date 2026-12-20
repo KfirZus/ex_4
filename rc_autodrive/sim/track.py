@@ -20,7 +20,7 @@ from rc_autodrive.config import SimConfig
 
 FloatArray = npt.NDArray[np.float64]
 TRACKS_DIR = Path(__file__).resolve().parents[2] / "tracks"
-TEXTURE_M_PER_PX = 0.004  # 4 mm per texture pixel
+TEXTURE_M_PER_PX = 0.004  # default: 4 mm per texture pixel (sim.texture_m_per_px)
 
 
 def load_points(name: str) -> FloatArray:
@@ -63,6 +63,7 @@ class Track:
     half_width_m: float
     texture: npt.NDArray[np.uint8]  # BGR top-down floor
     origin: tuple[float, float]     # world (x, y) of texture pixel (0, 0) top-left corner
+    m_per_px: float = TEXTURE_M_PER_PX
 
     @classmethod
     def build(cls, cfg: SimConfig, step_m: float = 0.005, seed: int = 1) -> "Track":
@@ -76,8 +77,9 @@ class Track:
         margin = cfg.lane_half_width_m + 0.8
         x0, y0 = center.min(axis=0) - margin
         x1, y1 = center.max(axis=0) + margin
-        w = int(np.ceil((x1 - x0) / TEXTURE_M_PER_PX))
-        h = int(np.ceil((y1 - y0) / TEXTURE_M_PER_PX))
+        mpp = cfg.texture_m_per_px
+        w = int(np.ceil((x1 - x0) / mpp))
+        h = int(np.ceil((y1 - y0) / mpp))
         rng = np.random.default_rng(seed)
         tex = np.empty((h, w, 3), np.float32)
         tex[:] = cfg.floor_bgr
@@ -89,16 +91,16 @@ class Track:
 
         def to_px(p: FloatArray) -> npt.NDArray[np.int32]:
             px = np.empty_like(p)
-            px[:, 0] = (p[:, 0] - x0) / TEXTURE_M_PER_PX
-            px[:, 1] = (y1 - p[:, 1]) / TEXTURE_M_PER_PX
+            px[:, 0] = (p[:, 0] - x0) / mpp
+            px[:, 1] = (y1 - p[:, 1]) / mpp
             return np.round(px * 16).astype(np.int32)  # 4 fractional bits for cv2 shift
 
         normal = np.stack([-np.sin(heading), np.cos(heading)], axis=1)
-        bw = max(1, round(cfg.boundary_width_m / TEXTURE_M_PER_PX))
+        bw = max(1, round(cfg.boundary_width_m / mpp))
         for side in (1.0, -1.0):
             edge = center + side * cfg.lane_half_width_m * normal
             cv2.polylines(tex8, [to_px(edge)], True, cfg.boundary_bgr, bw, cv2.LINE_AA, 4)
-        lw = max(1, round(cfg.line_width_m / TEXTURE_M_PER_PX))
+        lw = max(1, round(cfg.line_width_m / mpp))
         period = cfg.dash_m + cfg.gap_m
         on = (s % period) < cfg.dash_m
         gap0, gap_len = cfg.missing_center
@@ -114,7 +116,7 @@ class Track:
             elif start is not None:
                 cv2.polylines(tex8, [pts[start:i]], False, cfg.line_bgr, lw, cv2.LINE_AA, 4)
                 start = None
-        return cls(center, heading, s, length, cfg.lane_half_width_m, tex8, (float(x0), float(y1)))
+        return cls(center, heading, s, length, cfg.lane_half_width_m, tex8, (float(x0), float(y1)), mpp)
 
     def nearest(self, x: float, y: float) -> tuple[int, float]:
         """Index of the nearest centerline point and the signed offset (left +), meters."""

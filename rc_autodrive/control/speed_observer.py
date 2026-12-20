@@ -24,6 +24,9 @@ import numpy.typing as npt
 
 from rc_autodrive.config import CameraConfig
 
+MIN_SHIFT_PX = 5      # register frames at least this far apart (pixels of the top view)
+MAX_HISTORY = 40      # frames kept to look back over
+
 
 class SpeedObserver:
     def __init__(self, cam: CameraConfig, size: tuple[int, int], near_m: float = 0.15,
@@ -45,7 +48,7 @@ class SpeedObserver:
         self._map_x = (w / 2 + f * xc).astype(np.float32)
         self._map_y = (h / 2 + f * yc).astype(np.float32)
         self._win = cv2.createHanningWindow((cols, rows), cv2.CV_32F)
-        self._prev: npt.NDArray[np.float32] | None = None
+        self._hist: list[tuple[npt.NDArray[np.float32], float]] = []   # (top view, model ds since the one before)
         self.gain = 1.0
         self.samples = 0
 
@@ -57,16 +60,33 @@ class SpeedObserver:
 
     def update(self, image: npt.NDArray[np.uint8], model_ds: float | None) -> float:
         """Feed a frame and the distance the model says was driven since the last one
-        (None: turning, or unknown). Returns the speed gain (real / model)."""
-        top = self.top_view(image)
-        prev, self._prev = self._prev, top
-        if prev is None or model_ds is None or model_ds < 2 * self.m_per_px:
+        (None: turning, or unknown). Returns the speed gain (real / model).
+
+        A slow car moves the floor by less than a pixel of the top view per frame
+        (the 6401: ~2 mm), so the frame is compared with the newest earlier one
+        that the model says is at least ``MIN_SHIFT_PX`` pixels back.
+        """
+        top = cv2.GaussianBlur(self.top_view(image), (0, 0), 1.0)   # sensor noise, not floor
+        if model_ds is None:
+            self._hist = [(top, 0.0)]                  # turning: start over
             return self.gain
-        (dx, dy), response = cv2.phaseCorrelate(prev, top, self._win)
-        if response < 0.15 or abs(dx) > 3:                      # no texture, or turning
+        self._hist.append((top, model_ds))
+        need = MIN_SHIFT_PX * self.m_per_px
+        back, ref = 0.0, None
+        for k in range(len(self._hist) - 1, 0, -1):     # walk back until far enough
+            back += self._hist[k][1]
+            if back >= need:
+                ref = self._hist[k - 1][0]
+                del self._hist[:k - 1]
+                break
+        if len(self._hist) > MAX_HISTORY:
+            del self._hist[0]
+        if ref is None:
             return self.gain
-        measured = dy * self.m_per_px                            # floor moves down = toward the car
-        ratio = measured / model_ds
+        (dx, dy), response = cv2.phaseCorrelate(ref, top, self._win)
+        if response < 0.1 or abs(dx) > 3:                       # no texture, or turning
+            return self.gain
+        ratio = dy * self.m_per_px / back                         # floor moves down = toward the car
         if 0.2 < ratio < 6.0:
             self.samples += 1
             a = 0.2 if self.samples < 10 else 0.05

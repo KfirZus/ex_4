@@ -173,3 +173,15 @@ def test_new_settings_are_checked() -> None:
         validate(replace(AppConfig(), pilot=replace(PilotConfig(), line_polarity="grey")))
     validate(replace(AppConfig(), camera=replace(CameraConfig(), pitch_deg=0.0)))   # level camera is fine
     assert load_config("config.yaml").pilot.mode == "race"
+
+
+def test_real_car_profile_drives_the_small_track() -> None:
+    """config.paper.yaml (6401, black lines on paper, 3 cm level camera) in the sim on a
+    track with 8-11 cm bends, and with a car three times faster than the model
+    (a charged battery): the speed observer brings the speed back to the target."""
+    cfg = load_config("config.paper.yaml")
+    assert cfg.pilot.line_polarity == "dark" and cfg.camera.pitch_deg == 0.0
+    r = run(cfg, duration_s=20.0, stop_on_exit=True)
+    assert r.score.time_s >= 20.0 - 0.05 and r.score.out_of_lane_s == 0.0
+    fast = run(replace(cfg, sim=replace(cfg.sim, real_speed_factor=3.0)), duration_s=20.0, stop_on_exit=True)
+    assert fast.score.out_of_lane_s == 0.0

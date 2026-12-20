@@ -111,6 +111,7 @@ class TrackMap:
         self._since_match = 0.0
         self._ready = False
         self._win = max(1, int(round(cfg.map_smooth_m / self.ds)))
+        self._since_check = 0.0
 
     @property
     def ready(self) -> bool:
@@ -148,33 +149,51 @@ class TrackMap:
             self._localize()
 
     def _try_close(self) -> None:
-        """The lap is closed when the newest stretch repeats the start (best shift by correlation)."""
+        """The lap is closed when everything driven since L meters ago repeats what was
+        driven before: the correlation over the whole overlap, not just the newest
+        stretch, and only once the overlap is a good part of the lap. A track that
+        repeats a shape (two equal hairpins) matches a short stretch at the wrong L;
+        it does not match over a third of a lap.
+
+        All lap lengths are scored at once with an FFT (the curvature is centred
+        on its mean once, not per window), every ``map_check_m`` of driving: the
+        per-length loop of the first version took 45-115 ms on the real car,
+        every 10 cm (log 2026-12-20).
+        """
         cfg = self._cfg
         w = int(cfg.map_match_m / self.ds)
         n = len(self._kappa)
-        if n * self.ds < cfg.map_min_lap_m + cfg.map_match_m or n % 5:
+        if n * self.ds < cfg.map_min_lap_m + cfg.map_match_m:
             return
+        self._since_check += self.ds
+        if self._since_check < cfg.map_check_m:
+            return
+        self._since_check = 0.0
         k = _smooth(np.asarray(self._kappa), self._win)
-        tail = k[-w:]
-        if np.std(tail) < 0.2:          # a straight matches every straight: wait for a bend
+        if np.std(k[-w:]) < 0.2:          # a straight matches every straight: wait for a bend
             return
-        # A lap length L fits when everything driven since L ago repeats what was
-        # driven before: compare the whole overlap, not just the newest stretch, and
-        # wait until the overlap is a good part of the lap. A track that repeats a
-        # shape (two equal hairpins) matches a short stretch at the wrong L; it
-        # does not match over a third of a lap.
-        best, best_l = 0.0, 0
-        for lap in range(int(cfg.map_min_lap_m / self.ds), n - w + 1):
-            over = n - lap
-            c = _norm_corr(k[lap:], k[:over])
-            if c > best:
-                best, best_l = c, lap
+        c = k - k.mean()
+        size = 1 << int(math.ceil(math.log2(2 * n)))
+        f = np.fft.rfft(c, size)
+        cross = np.fft.irfft(f * np.conj(f), size)[:n]          # sum_i c[i + L] c[i]
+        sq = np.concatenate([[0.0], np.cumsum(c * c)])
+        lags = np.arange(n)
+        den = np.sqrt((sq[n] - sq[lags]) * sq[n - lags])         # |c[L:]| |c[:n-L]|
+        corr = np.where(den > 1e-12, cross / np.maximum(den, 1e-12), 0.0)
+        lo = int(cfg.map_min_lap_m / self.ds)
+        hi = n - w
+        if hi <= lo:
+            return
+        best_l = lo + int(np.argmax(corr[lo:hi + 1]))
+        best = float(corr[best_l])
         if best < cfg.map_close_corr or n - best_l < max(w, cfg.map_confirm_frac * best_l):
             return
         lap_k = np.asarray(self._kappa)[n - best_l:]   # the last full lap, ending where the car is now
         turn = float(np.sum(lap_k)) * self.ds
         if abs(abs(turn) - 2 * math.pi) < cfg.map_turn_tol * 2 * math.pi:
             self._build(lap_k, position=0.0)
+        elif n * self.ds > cfg.map_max_record_m:
+            self._kappa = self._kappa[-int(cfg.map_max_record_m / 2 / self.ds):]   # give up the oldest half
 
     def _build(self, lap: FloatArray, position: float) -> None:
         cfg = self._cfg

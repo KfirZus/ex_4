@@ -87,6 +87,29 @@ python -m rc_autodrive.sim.benchmark --track oval                 # race pilot (
 python -m rc_autodrive.sim.benchmark --randomize 12 --duration 40 # robustness
 ```
 
+## On the real car: `config.paper.yaml`
+
+The first real-car run of this branch (log 2026-12-20) used `config.yaml`,
+main's generic simulator car (camera 9 cm high tilted 18 degrees, 1.6 m/s,
+white lines on a dark road). The pilot projected the black paper lines with
+the wrong camera, swung the wheel between full locks, drove in circles at
+40-50 % throttle, and the track-map search cost 45-115 ms every 10 cm. Fixed:
+
+- `config.paper.yaml`: the 6401 on paper (values measured on the car where
+  known, ASSUMED where not), `line_polarity: dark`.
+  `py -m rc_autodrive --config config.paper.yaml --backend udp`
+- the lap search scores every lap length with one FFT, every 10-25 cm of
+  driving: under 2 ms;
+- the MPC plans a fixed distance ahead (12 cm) at toy-car speeds;
+- the speed observer compares frames several frames apart (the 6401 moves
+  ~2 mm per frame) and blurs out sensor noise.
+
+In the simulator with this profile on `tracks/small.yaml` (the default track
+at a quarter size: 8-11 cm bends, like the boards), MPC and LQR drive full
+laps with 0.5-0.6 cm mean offset; main's PD pilot leaves the track after 16 s.
+A car three times faster than the model (charged battery) stays on, at ~0.06
+m/s instead of 0.16 m/s without the observer.
+
 ## Measurements that would make the simulator match the real car
 
 The simulator on this branch still uses `main`'s generic car and dark road.

@@ -135,7 +135,8 @@ class RacePilot:
         now = frame.arrived_at if now is None else now
         if cfg.speed_observer and self.observer is None:
             h, w = frame.image.shape[:2]
-            self.observer = SpeedObserver(self._cam, (w, h))
+            self.observer = SpeedObserver(self._cam, (w, h), cfg.observer_near_m, cfg.observer_far_m,
+                                          cfg.observer_half_m, cfg.observer_m_per_px)
         ds = None
         if self._last_t is not None:
             dt = now - self._last_t

@@ -153,6 +153,11 @@ class PilotConfig:
     mpc_steps: int = 12                  # MPC horizon, control steps (x frame period)
     mpc_r_rate: float = 0.01             # MPC penalty on changing the curvature
     mpc_iters: int = 30
+    mpc_horizon_m: float = 0.0           # >0: the MPC looks this far ahead whatever the speed (slow car)
+    observer_near_m: float = 0.15        # speed observer: floor patch it registers (forward range,
+    observer_far_m: float = 0.6
+    observer_half_m: float = 0.2         # ...half width, and resolution)
+    observer_m_per_px: float = 0.004
     speed_observer: bool = True          # measure the real speed per throttle % from the camera
     observer_max_kappa: float = 0.6      # ...only while driving straighter than this (1/m)
     a_lat_mps2: float = 2.0              # speed planning: sideways acceleration in bends
@@ -166,6 +171,8 @@ class PilotConfig:
     map_close_corr: float = 0.9
     map_turn_tol: float = 0.6            # a closed lap turns 360 deg within this fraction
     map_confirm_frac: float = 0.3        # ...and keeps repeating for this part of a lap
+    map_check_m: float = 0.25            # look for the lap's end this often (driving distance)
+    map_max_record_m: float = 60.0       # no lap found in this much driving: drop the oldest half
     map_rematch_m: float = 0.25
     map_search_m: float = 0.6            # localization searches this far around the guess
     map_min_match: float = 0.6
@@ -209,6 +216,7 @@ class SimConfig:
     light: float = 1.0                   # brightness of the scene (exposure)
     camera_pitch_offset_deg: float = 0.0  # the real camera is tilted this much more than the model says
     camera_height_scale: float = 1.0
+    texture_m_per_px: float = 0.004      # floor texture resolution (1 mm for 5 mm marker lines)
     missing_center: tuple[float, float] = (0.0, 0.0)  # (start m along the lap, length m) of center line rubbed off
 
 
