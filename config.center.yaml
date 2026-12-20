@@ -37,7 +37,8 @@ timing:
 safety:
   watchdog_hz: 50.0
   loop_stall_timeout_s: 0.30
-  still_stall_timeout_s: 1.0     # while the car stands still (zero throttle for still_after_s)
+  still_stall_timeout_s: 2.5     # while the car stands still (zero throttle for still_after_s);
+                                 # 2026-12-20: three 1.4-1.5 s laptop hiccups at standstill
   still_after_s: 0.6
   frame_timeout_s: 1.0
   stop_burst_count: 10

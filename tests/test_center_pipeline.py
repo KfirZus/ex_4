@@ -15,7 +15,7 @@ import pytest
 
 from rc_autodrive.config import load_config
 from rc_autodrive.control.primitives import CarModel
-from rc_autodrive.control.stepper import StopAndGoPilot, driving_line
+from rc_autodrive.control.stepper import StopAndGoPilot, _untangle, driving_line
 from rc_autodrive.perception.birdseye import view_for
 from rc_autodrive.perception.candidates import find_candidates
 from rc_autodrive.perception.classify import (Cls, LaneFinder, Level, _clean_extension,
@@ -193,3 +193,46 @@ def test_side_line_shifted_into_a_sharp_corner_is_cut_where_it_folds() -> None:
     seg = np.diff(rest, axis=0)
     along = seg[:, 0] * np.cos(hd[6:6 + len(seg)]) + seg[:, 1] * np.sin(hd[6:6 + len(seg)])
     assert np.all(along > 0)                                             # no backward piece
+
+
+def _right_corner() -> np.ndarray:
+    a = np.linspace(0, np.pi / 2, 30)
+    return np.vstack([np.stack([np.arange(0.06, 0.15, 0.005), np.zeros(18)], 1),
+                      np.stack([0.15 + 0.05 * np.sin(a), -0.05 + 0.05 * np.cos(a)], 1),
+                      np.stack([np.full(10, 0.2), -0.05 - np.arange(1, 11) * 0.01], 1)])
+
+
+def test_driving_line_may_stay_on_the_inside_before_a_corner() -> None:
+    """Real run 2026-12-19: on the inside of the first right corner the car was steered
+    back out to the middle and then could not make the turn."""
+    mid = _right_corner() + np.array([0.0, 0.07])   # the car 7 cm right of the middle
+    plain = driving_line(mid, 0.065, 0.025)
+    wide = driving_line(mid, 0.065, 0.025, inside=0.03)
+    # it keeps further to the inside (right, -y) up to the corner instead of pulling out
+    assert wide[:12, 1].mean() < plain[:12, 1].mean() - 0.01
+    assert _dist_to_polyline(wide, mid).max() <= 0.065 + 0.03 + 1e-6
+    # on a straight nothing changes
+    straight = np.stack([np.arange(0.06, 0.40, 0.01), np.zeros(34)], 1)
+    assert np.allclose(driving_line(straight, 0.065, 0.025, inside=0.03),
+                       driving_line(straight, 0.065, 0.025))
+
+
+def test_untangle_drops_points_that_step_back() -> None:
+    p = np.array([[0.10, 0.05], [0.15, 0.04], [0.20, 0.034], [0.185, 0.044], [0.189, 0.03],
+                  [0.188, 0.0], [0.186, -0.04]])
+    u = _untangle(p)
+    seg = np.diff(u, axis=0)
+    cos = (seg[1:] * seg[:-1]).sum(1) / np.hypot(*seg[1:].T) / np.hypot(*seg[:-1].T)
+    assert np.all(cos > -0.5)                       # no reversals left
+    assert np.allclose(u[-1], p[-1])                # the turn after the zigzag is kept
+    # a sharp but real 90 deg turn is kept whole
+    turn = np.array([[0.0, 0.0], [0.01, 0.0], [0.02, 0.0], [0.02, -0.01], [0.02, -0.02]])
+    assert len(_untangle(turn)) == len(turn)
+
+
+def test_driving_line_never_widens_on_the_outside_of_a_bend() -> None:
+    """Sim 'dim light' (S-bend): the allowance once let the car hug the outside of a left
+    bend and leave the board. Only a car already on the inside keeps its place."""
+    mid = _right_corner() + np.array([0.0, -0.07])  # the car 7 cm LEFT of the middle (outside)
+    assert np.allclose(driving_line(mid, 0.065, 0.025, inside=0.03),
+                       driving_line(mid, 0.065, 0.025))

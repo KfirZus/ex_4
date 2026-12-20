@@ -105,6 +105,7 @@ class StopAndGoPilot:
         self._mem_move: Move | None = None
         self._mem_age = 0
         self._pred: np.ndarray | None = None     # that line moved into this stop's car frame
+        self._eye = None                         # the bird's-eye grid of the captured frames
         self.stops: list[StopRecord] = []
         self.view = ViewState()
         self.stop_reason = ""
@@ -155,6 +156,7 @@ class StopAndGoPilot:
                 self._enter(Phase.CAPTURE)
         if self.phase is Phase.CAPTURE:
             eye = view_for(self.cfg.camera, img)
+            self._eye = eye
             cand = find_candidates(eye, img)
             est = LaneFinder(eye, self.cfg.lane).find(cand, self._pred)
             self._cands.append(cand)
@@ -209,8 +211,14 @@ class StopAndGoPilot:
                 step = min(step, self.st.creep_m)
                 rec.reasons.append("line ends ahead: short step")
             w = f.est.w if f.est is not None else self.cfg.lane.half_width_m
-            line = driving_line(_continue_bend(path, self.st.bend_extend_m), w,
-                                self.st.lane_margin_m)
+            mid = _continue_bend(path, self.st.bend_extend_m)
+            line = driving_line(mid, w, self.st.lane_margin_m, inside=self.st.corner_inside_m,
+                                bend_kappa=self.st.bend_kappa, bend_reach=self.st.bend_reach_m)
+            if self.st.corner_inside_m > 0 and not self._on_board(line):
+                # past the inner line is only allowed where the board goes on (the inside
+                # of an S-bend's left turn is the board edge)
+                line = driving_line(mid, w, self.st.lane_margin_m)
+                rec.reasons.append("inside of the bend is off the board")
             self.view.line = line
             move, target = self._move_toward(line, step)
             self._recaptures = self._weak = 0
@@ -249,6 +257,20 @@ class StopAndGoPilot:
         self._enter(Phase.STEER)
         return DriveCommand(move.steering, 0.0)
 
+    def _on_board(self, line: np.ndarray) -> bool:
+        """No point of ``line`` lies where the captured frames see floor, not board."""
+        eye = self._eye
+        if eye is None or not self._cands:
+            return True
+        board = self._cands[-1].board
+        rows, cols = board.shape
+        r = np.rint((eye.x_far - line[:, 0]) / eye.res).astype(int)
+        c = np.rint((eye.y_half - line[:, 1]) / eye.res).astype(int)
+        ok = (r >= 0) & (r < rows) & (c >= 0) & (c < cols)
+        r, c = r[ok], c[ok]
+        seen = eye.valid[r, c].astype(bool)
+        return not bool(np.any(seen & ~board[r, c].astype(bool)))
+
     @property
     def stop_cands(self) -> list:
         """The candidates of this stop's captured frames (valid in ``on_stop``)."""
@@ -286,6 +308,11 @@ class StopAndGoPilot:
             gap = float(np.median(_dist(near, ahead))) if len(near) else 0.0
             if gap <= self.st.memory_agree_m:
                 return _extend(est.middle, ahead), f.level
+            if gap > self.st.jump_max_m and self._mem_age == 0:
+                # a jump no 6-10 cm step can make (real run 2026-12-20, S-bend exit: from
+                # +0.6 to +16 cm in one step, then a full-lock turn the wrong way)
+                rec.reasons.append(f"line jumped {gap * 100:.1f} cm: following the remembered line")
+                return ahead, Level.MEMORY
             # what is seen now wins over what was remembered: the move itself is only
             # known to 10-20 %
             rec.reasons.append(f"line moved {gap * 100:.1f} cm against the last stop")
@@ -376,14 +403,25 @@ def _extend(path: np.ndarray, more: np.ndarray, max_len: float = 0.40) -> np.nda
     return out[s <= max(max_len, s[min(len(path), len(s)) - 1])]
 
 
-def driving_line(middle: np.ndarray, w: float, margin: float, iters: int = 400) -> np.ndarray:
+def driving_line(middle: np.ndarray, w: float, margin: float, iters: int = 400,
+                 inside: float | None = None, bend_kappa: float = 4.0,
+                 bend_reach: float = 0.15) -> np.ndarray:
     """The line the car should drive: as straight as the lane allows.
 
     The board's middle line turns with a 3-8 cm radius in its corners; the car's
     tightest circle is 15-19 cm. Like a driver, the car moves to the inside of the lane
     before a corner and cuts it: an elastic band starts at the car (heading straight
     ahead), follows the middle line, is pulled straight, and is held inside the lane
-    (``w - margin`` either side of the middle)."""
+    (``w - margin`` either side of the middle).
+
+    ``inside``: when the car is already on the inner side of the main bend ahead (the
+    middle curving more than ``bend_kappa``, starting at most ``bend_reach`` ahead), the line may
+    stay where the car is, up to ``w + inside`` from the middle, until that bend is done.
+    Real run 2026-12-19: the car came into the first right corner on its inside and was
+    steered back out to the middle, then needed seven full-lock steps and ended at the
+    outer board edge. A car on the inside of a bend tighter than it can turn should stay
+    there; running a little over the inner line is far better than off the board."""
+    middle = _untangle(middle)
     if len(middle) < 3:
         return middle
     # resample the middle every 1 cm
@@ -397,6 +435,23 @@ def driving_line(middle: np.ndarray, w: float, margin: float, iters: int = 400) 
     t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
     n = np.stack([-t[:, 1], t[:, 0]], 1)
     lim = max(w - margin, 0.005)
+    lo, hi = np.full(len(m), -lim), np.full(len(m), lim)
+    if inside is not None and len(m) >= 5:
+        # the car where it is now, across the middle line's start (+ = left of it)
+        d0 = float((-m[0]) @ n[0])
+        k = np.convolve(_signed_curvature(m), np.ones(5) / 5.0, mode="same")
+        reach = int(round(bend_reach / 0.01))
+        best = _main_bend(k, bend_kappa, reach)
+        if best is not None:
+            a, e, turn = best
+            if abs(d0) > lim and np.sign(turn) == np.sign(d0):
+                # the car is already on the inside of the main bend ahead: let it stay
+                # there (up to ``inside`` past the inner line) until that bend is done
+                room = min(abs(d0), w + inside)
+                if d0 < 0:
+                    lo[:e + 1] = np.minimum(lo[:e + 1], -room)
+                else:
+                    hi[:e + 1] = np.maximum(hi[:e + 1], room)
     d = np.zeros(len(m))
     prev0 = np.array([0.0, 0.0])                     # the car (the first point's neighbour)
     for _ in range(iters):
@@ -406,5 +461,52 @@ def driving_line(middle: np.ndarray, w: float, margin: float, iters: int = 400) 
         target = 0.5 * (left + right)
         step = ((target - p) * n).sum(1)
         step[-1] = 0.0                               # the far end stays on the middle line
-        d = np.clip(d + 0.8 * step, -lim, lim)
+        d = np.clip(d + 0.8 * step, lo, hi)
     return m + d[:, None] * n
+
+
+def _untangle(path: np.ndarray, min_step: float = 0.004) -> np.ndarray:
+    """Drop points that go back along the line (a joined corner can zigzag:
+    x 20 -> 18.5 -> 18.9 cm on the real car, 2026-12-19, frame 3176), so that its
+    normals, and the inside of the bend, are those of the line itself."""
+    if len(path) < 3:
+        return path
+    keep = [path[0]]
+    for q in path[1:]:
+        v = q - keep[-1]
+        n = float(np.hypot(*v))
+        if n < min_step:
+            continue
+        if len(keep) >= 2:
+            u = keep[-1] - keep[-2]
+            cos = float(v @ u) / max(n * float(np.hypot(*u)), 1e-12)
+            if cos < -0.5:                   # goes back by more than 120 deg in one step
+                continue
+        keep.append(q)
+    return np.array(keep)
+
+
+def _main_bend(k: np.ndarray, kappa: float, reach: int) -> tuple[int, int, float] | None:
+    """The bend that turns most (start, end, turn in rad per cm step) among those starting
+    within ``reach`` points. Not just the first one: on the real car (2026-12-20, after
+    the S-bend) a small wiggle of the traced line hid the 90 deg corner behind it."""
+    runs, i, n = [], 0, len(k)
+    while i < n:
+        if abs(k[i]) > kappa:
+            j = i
+            while j + 1 < n and np.sign(k[j + 1]) == np.sign(k[i]) and abs(k[j + 1]) > 0.5 * kappa:
+                j += 1
+            runs.append((i, j, float(k[i:j + 1].sum() * 0.01)))
+            i = j + 1
+        else:
+            i += 1
+    runs = [r for r in runs if r[0] <= reach]
+    return max(runs, key=lambda r: abs(r[2])) if runs else None
+
+
+def _signed_curvature(m: np.ndarray) -> np.ndarray:
+    """Curvature (1/m, + = turning left) at each point of an evenly spaced polyline."""
+    d1 = np.gradient(m, axis=0)
+    d2 = np.gradient(d1, axis=0)
+    num = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    return num / np.maximum(np.hypot(d1[:, 0], d1[:, 1]) ** 3, 1e-12)

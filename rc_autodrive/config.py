@@ -66,7 +66,7 @@ class TimingConfig:
 class SafetyConfig:
     watchdog_hz: float = 50.0
     loop_stall_timeout_s: float = 0.30
-    still_stall_timeout_s: float = 1.0   # the loop may take this long once the car stands still
+    still_stall_timeout_s: float = 2.5   # the loop may take this long once the car stands still
     still_after_s: float = 0.6           # zero throttle this long = standing still (coast + margin)
     frame_timeout_s: float = 1.0
     stop_burst_count: int = 10
@@ -179,9 +179,13 @@ class StepperConfig:
     lookahead_extra_m: float = 0.04   # steer at the middle line this far past the step
     memory_agree_m: float = 0.015     # this stop's line and the remembered one must agree this well
     memory_stops: int = 2             # stops in a row that may run on the remembered line
+    jump_max_m: float = 0.08          # this stop's line further than this from the remembered one: use memory
     corner_turn_deg: float = 45.0     # line turning more than this just ahead: short steps
     lane_margin_m: float = 0.025      # the driving line keeps this far inside the side lines
     bend_extend_m: float = 0.06       # continue a bend this far past where the line was seen
+    corner_inside_m: float = 0.03     # in a bend the driving line may go this far past the inner side line
+    bend_kappa: float = 4.0           # middle line curving more than this (1/m) is a bend
+    bend_reach_m: float = 0.35        # ... starting at most this far ahead (the inside allowance runs up to it)
     record_step_m: float = 0.10       # longest step on the board-recording lap
 
 
@@ -406,8 +410,8 @@ def validate(cfg: AppConfig) -> None:
         raise ConfigError("stop burst must finish within 0.5 s (SRS NFR-6)")
     if s.loop_stall_timeout_s <= 0 or s.frame_timeout_s <= 0:
         raise ConfigError("safety timeouts must be positive")
-    if not 0 < s.still_stall_timeout_s <= 2.0 or s.still_after_s < 0.3:
-        raise ConfigError("safety: still_stall_timeout_s must be 0..2 s and still_after_s >= 0.3 s")
+    if not 0 < s.still_stall_timeout_s <= 3.0 or s.still_after_s < 0.3:
+        raise ConfigError("safety: still_stall_timeout_s must be 0..3 s and still_after_s >= 0.3 s")
     for name in ("straight_speed", "turn_speed"):
         if not 0 <= getattr(r, name) <= 100:
             raise ConfigError(f"race.{name} must be 0..100 %")
