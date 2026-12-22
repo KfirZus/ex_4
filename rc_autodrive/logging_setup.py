@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
+import logging.handlers
+import queue
 import time
 from typing import Any
 
@@ -37,9 +40,33 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
+_listener: logging.handlers.QueueListener | None = None
+
+
+def _stop_listener() -> None:
+    global _listener
+    if _listener is not None:
+        _listener.stop()
+        _listener = None
+
+
 def setup_logging(level: str = "INFO", as_json: bool = False) -> None:
+    """Log lines go through a queue to a writer thread.
+
+    Why: writing to the console can block for seconds on Windows (a click or text
+    selection in the console window pauses every write; a busy IDE console is slow).
+    Written from the control loop, that froze the loop and the watchdog stopped the
+    car (2026-12-17 runs: 1-1.9 s frames, each on a frame that logged a step plan).
+    Now the loop only puts the record on a queue.
+    """
+    global _listener
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter() if as_json else KeyValueFormatter())
+    _stop_listener()
+    q: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    _listener = logging.handlers.QueueListener(q, handler, respect_handler_level=True)
+    _listener.start()
+    atexit.register(_stop_listener)          # flush what is queued when the program ends
     root = logging.getLogger()
-    root.handlers[:] = [handler]
+    root.handlers[:] = [logging.handlers.QueueHandler(q)]
     root.setLevel(level.upper())

@@ -11,7 +11,7 @@ import logging
 import time
 from dataclasses import dataclass
 
-from rc_autodrive.config import AppConfig
+from rc_autodrive.config import AppConfig, config_fingerprint
 from rc_autodrive.control.lane_pilot import LanePilot
 from rc_autodrive.control.loop import ControlLoop
 from rc_autodrive.control.pilot import Pilot
@@ -24,7 +24,19 @@ from rc_autodrive.telemetry.recorder import CsvRecorder
 log = logging.getLogger(__name__)
 
 KEY_GUIDE = "G start | X stop | M auto/manual | 1/2 straight -/+ | 3/4 turn -/+ | WASDC SPACE manual | P shot | Q quit"
+VIEW_PERIOD_S = 1.0 / 15.0
 MANUAL_STEER_STEP = 5.0  # steering units per key press in manual mode
+
+
+def _fit_screen(w: int, h: int) -> tuple[int, int]:
+    """The window size for a ``w`` x ``h`` picture: never larger than the screen."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32  # type: ignore[attr-defined]
+        f = min(1.0, 0.98 * u.GetSystemMetrics(0) / w, 0.88 * u.GetSystemMetrics(1) / h)
+    except (AttributeError, OSError):      # not Windows
+        f = 1.0
+    return (int(w * f), int(h * f)) if f > 0 else (w, h)
 
 
 @dataclass
@@ -37,7 +49,10 @@ class RunSummary:
 
 
 class App:
-    def __init__(self, cfg: AppConfig, pilot: Pilot | None = None) -> None:
+    def __init__(self, cfg: AppConfig, pilot: Pilot | None = None,
+                 cfg_path: str | None = None) -> None:
+        self._drawn_at = 0.0
+        self._window_made = False
         self.cfg = cfg
         self.camera, self.drive = create_backend(cfg)
         self.race = RaceState(cfg.race)
@@ -45,6 +60,15 @@ class App:
         self.watchdog = Watchdog(cfg.safety, self.sender, self.camera.buffer, self._on_trip)
         self.recorder = CsvRecorder(cfg.logging.record_dir)
         pilot = pilot or LanePilot(cfg.pilot, cfg.camera, cfg.car)
+        self.pilot = pilot
+        self.recorder.write_meta({
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": cfg.backend.value,
+            "pilot": type(pilot).__name__, "config_path": cfg_path,
+            "config_hash": config_fingerprint(cfg),
+        })
+        set_recording = getattr(self.camera, "set_recording", None)
+        if cfg.logging.record_camera and callable(set_recording):
+            set_recording(self.recorder.run_dir / "camera.mp4")
         self.loop = ControlLoop(self.camera.buffer, pilot, self.race,
                                 self.sender, self.watchdog, cfg.timing.max_frame_age_ms,
                                 self.recorder)
@@ -57,6 +81,9 @@ class App:
         self.loop.request_fresh_start()
         self.loop.set_manual(DriveCommand.neutral())
         self.race.start_race()
+        on_start = getattr(self.pilot, "on_start", None)   # e.g. the calibration's next part
+        if callable(on_start):
+            on_start()
         self.watchdog.arm()
         log.info("race started", extra={"duration_s": self.cfg.race.duration_s})
 
@@ -135,7 +162,7 @@ class App:
             if auto_start:
                 self.start_race()
             end = time.monotonic() + duration_s
-            while time.monotonic() < end:
+            while time.monotonic() < end and not getattr(self.pilot, "finished", False):
                 time.sleep(0.05)
         finally:
             summary = self.summary()
@@ -143,10 +170,11 @@ class App:
         return summary
 
     def run_window(self) -> RunSummary:
+        """Until Q/Esc, or until the pilot says it has finished (``pilot.finished``)."""
         import cv2
         self._start_threads()
         try:
-            while True:
+            while not getattr(self.pilot, "finished", False):
                 self._draw()
                 key = cv2.waitKey(15)
                 if key != -1 and not self.handle_key(key & 0xFF):
@@ -179,7 +207,33 @@ class App:
             lines += status_lines()
         if self.watchdog.tripped:
             lines.append(f"STOPPED: {self.watchdog.tripped.value}")
-        img = draw_overlay(status.frame.image, geo, status.command, lines)
+        banner = getattr(self.pilot, "banner", "")   # what the operator must do now
+        draw = getattr(self.pilot, "draw", None)       # the live pilot draws its own lane view
+        if callable(draw):
+            # the big view takes a while to draw: 15 a second leaves the time to the driving
+            # (keys are still read on every round)
+            now = time.monotonic()
+            if now - self._drawn_at < VIEW_PERIOD_S:
+                return
+            self._drawn_at = now
+            img = draw(status.frame.image)
+            for i, text in enumerate(lines):
+                cv2.putText(img, text, (8, 44 + 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255),
+                            1, cv2.LINE_AA)
+        else:
+            img = draw_overlay(status.frame.image, geo, status.command, lines)
+        if banner:
+            for i, text in enumerate(banner.split("\n")):
+                org = (10, img.shape[0] // 2 + 34 * i)
+                cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 5, cv2.LINE_AA)
+                cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2,
+                            cv2.LINE_AA)
         cv2.putText(img, KEY_GUIDE, (8, img.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                     (255, 255, 255), 1, cv2.LINE_AA)
+        if not self._window_made:
+            # resizable, opened at the picture's size (the live pilot's view is 1680 x 860)
+            cv2.namedWindow("RC Auto-Driver", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+            w, h = _fit_screen(img.shape[1], img.shape[0])
+            cv2.resizeWindow("RC Auto-Driver", w, h)
+            self._window_made = True
         cv2.imshow("RC Auto-Driver", img)

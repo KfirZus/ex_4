@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from rc_autodrive.control.pilot import Pilot, PilotOutput
-from rc_autodrive.control.race import RaceState
+from rc_autodrive.control.race import RaceSnapshot, RaceState
 from rc_autodrive.hal.base import LatestFrameBuffer
 from rc_autodrive.models import DriveCommand, Frame, Mode
 from rc_autodrive.safety import CommandSender, TripReason, Watchdog
@@ -24,6 +24,7 @@ from rc_autodrive.telemetry.recorder import CsvRecorder
 log = logging.getLogger(__name__)
 
 _WAIT_TIMEOUT_S = 0.05  # short, so the loop keeps petting the watchdog without frames
+_SLOW_FRAME_MS = 150.0  # frames slower than this are logged with where the time went
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class ControlLoop:
         watchdog: Watchdog,
         max_frame_age_ms: float,
         recorder: CsvRecorder | None = None,
+        max_pilot_errors: int = 5,
     ) -> None:
         self._frames = frames
         self._pilot = pilot
@@ -57,6 +59,8 @@ class ControlLoop:
         self._watchdog = watchdog
         self._max_age_s = max_frame_age_ms / 1000.0
         self._recorder = recorder
+        self._max_errors = max_pilot_errors
+        self.pilot_errors = 0   # pilot exceptions in a row
         self._lock = threading.Lock()
         self._status = LoopStatus()
         self._manual = DriveCommand.neutral()
@@ -109,6 +113,7 @@ class ControlLoop:
                 continue
             last_index = frame.index
             t0 = time.monotonic()
+            t0_fine = time.perf_counter()   # monotonic() ticks every ~16 ms on Windows
             age_s = frame.age_s(t0)
             if age_s > self._max_age_s:
                 skipped += 1
@@ -118,7 +123,9 @@ class ControlLoop:
                 self._watchdog.trip(TripReason.RACE_END)  # FR-27: stop + center
 
             race = self._race.snapshot(t0)
-            out = self._pilot.decide(frame, race)
+            p0 = time.perf_counter()
+            out = self._decide(frame, race)
+            pilot_ms = (time.perf_counter() - p0) * 1000.0
             if race.mode is Mode.AUTO:
                 command = out.command
             elif race.mode is Mode.MANUAL:
@@ -128,14 +135,42 @@ class ControlLoop:
             self._sender.set_command(command)
             sent = self._sender.current()
 
-            proc_ms = (time.monotonic() - t0) * 1000.0
+            proc_ms = (time.perf_counter() - t0_fine) * 1000.0
             processed += 1
+            if proc_ms > _SLOW_FRAME_MS:
+                # where a slow frame went: in the pilot, or outside it (logging, locks, the OS)
+                log.warning("slow frame", extra={"frame": frame.index, "proc_ms": round(proc_ms),
+                                                 "pilot_ms": round(pilot_ms)})
             if self._recorder is not None:
                 self._recorder.write(
                     frame=frame.index, wheel=sent.steering, speed=sent.speed,
                     mode=race.mode.value, frame_age_ms=age_s * 1000.0,
-                    proc_ms=proc_ms, line_found=out.line_found,
+                    proc_ms=proc_ms, pilot_ms=pilot_ms, line_found=out.line_found,
+                    debug=out.debug, trip=self._trip_text(),
                 )
             with self._lock:
                 self._status = LoopStatus(frame, sent, out, age_s * 1000.0, proc_ms,
                                           processed, skipped)
+
+    def _trip_text(self) -> str:
+        reason = self._watchdog.tripped
+        return "" if reason is None else reason.value
+
+    def _decide(self, frame: Frame, race: RaceSnapshot) -> PilotOutput:
+        """The pilot's decision; a crash in it stops the car instead of the loop thread.
+
+        Lesson from the old branch: one bad frame (odd geometry, a NaN) killed the
+        thread, the heartbeat kept sending the last AUTO command until the watchdog
+        saw the stall, and manual driving was dead until a restart.
+        """
+        try:
+            out = self._pilot.decide(frame, race)
+        except Exception:
+            self.pilot_errors += 1
+            if self.pilot_errors == 1 or self.pilot_errors % 50 == 0:
+                log.exception("pilot failed; neutral this frame", extra={"in_a_row": self.pilot_errors})
+            if self.pilot_errors >= self._max_errors and race.mode is Mode.AUTO:
+                self._watchdog.trip(TripReason.PILOT_ERROR)
+            return PilotOutput(DriveCommand.neutral(), False, {"pilot_error": 1.0})
+        self.pilot_errors = 0
+        return out

@@ -54,10 +54,13 @@ class LatestFrameBuffer:
         self._cond = threading.Condition()
         self._frame: Frame | None = None
         self._next_index = 0
+        self.fps = 25.0   # set by the camera from its stream; the frame clock uses it
 
-    def put(self, image: npt.NDArray[np.uint8]) -> Frame:
+    def put(self, image: npt.NDArray[np.uint8],
+            full: npt.NDArray[np.uint8] | None = None) -> Frame:
         with self._cond:
-            frame = Frame(image=image, index=self._next_index, arrived_at=time.monotonic())
+            frame = Frame(image=image, index=self._next_index, arrived_at=time.monotonic(),
+                          full=full, fps=self.fps)
             self._next_index += 1
             self._frame = frame
             self._cond.notify_all()

@@ -35,6 +35,8 @@ class TripReason(str, Enum):
     HEARTBEAT_STALL = "heartbeat sender stalled"
     EMERGENCY_STOP = "emergency stop"
     RACE_END = "race timer ended"
+    PILOT_ERROR = "pilot kept failing"
+    WATCHDOG_ERROR = "watchdog check failed"
     SHUTDOWN = "program exit"
 
 
@@ -121,7 +123,7 @@ class Watchdog:
         reason: TripReason | None = None
         frame = self._frames.latest()
         frame_t = frame.arrived_at if frame is not None else armed_at
-        if now - last_pet > self._cfg.loop_stall_timeout_s:
+        if now - last_pet > self._stall_limit(now):
             reason = TripReason.LOOP_STALL
         elif now - max(frame_t, armed_at) > self._cfg.frame_timeout_s:
             reason = TripReason.FRAME_TIMEOUT
@@ -130,6 +132,16 @@ class Watchdog:
         if reason is not None:
             self.trip(reason)
         return reason
+
+    def _stall_limit(self, now: float) -> float:
+        """How long the loop may go quiet. Short while the car may be moving; longer
+        once zero throttle has been going out for a while (the car has coasted to a
+        stop), when a slow frame (the stop-and-go pilot looking at its still frames)
+        cannot move it anywhere. The heartbeat keeps sending that zero throttle."""
+        c = self._cfg
+        if now - self._sender.still_since >= c.still_after_s:
+            return max(c.loop_stall_timeout_s, c.still_stall_timeout_s)
+        return c.loop_stall_timeout_s
 
     def start(self) -> None:
         self._running.set()
@@ -144,6 +156,10 @@ class Watchdog:
             except Exception:  # the watchdog must never die silently
                 log.exception("watchdog check failed; stopping car")
                 self._sender.latch_neutral()
+                try:
+                    self.trip(TripReason.WATCHDOG_ERROR)   # so the race shows STOPPED, not AUTO
+                except Exception:
+                    log.exception("watchdog trip failed")
             time.sleep(period)
 
     def stop(self) -> None:

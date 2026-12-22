@@ -92,6 +92,8 @@ class RaceState:
         with self._lock:
             if self._started_at is None or self._mode not in (Mode.AUTO, Mode.MANUAL):
                 return False
+            if self._cfg.duration_s <= 0:   # 0 = no time limit (test drives, calibration)
+                return False
             now = time.monotonic() if now is None else now
             return now - self._started_at >= self._cfg.duration_s
 
