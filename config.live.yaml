@@ -1,0 +1,156 @@
+﻿# =============================================================================
+#  Live fast run (branch claude/project-thread-k9wso2, built from main).
+#  One pilot: non-stop driving that steers from the live camera only - no recorded
+#  map. Every frame it finds the middle line and both side lines, predicts where the
+#  car will be when the command lands (the whole command + video delay), and keeps
+#  the car's body inside the side lines.
+#    real car:  python -m rc_autodrive --config config.live.yaml --driver live
+#    simulator: python -m rc_autodrive.sim.livetest            (white and pink boards)
+#               python -m rc_autodrive --config config.live.yaml --driver live --backend sim
+#  Every key is checked at start (rc_autodrive/config.py): a typo or an unsafe
+#  value stops the program before the car moves.
+#  MEASURED = taken on the real car or board.  ASSUMED = still to be measured.
+# =============================================================================
+
+backend: udp
+
+network:
+  car_ip: 172.16.11.1
+  control_port: 23458
+  rtsp_url: rtsp://172.16.11.1/live/ch00_1
+  connect_timeout_s: 5.0
+  rtsp_low_delay: true           # FFmpeg nobuffer + low_delay; set false if the video breaks up
+
+protocol:
+  base_packet_hex: "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+  steering_offset: 9
+  throttle_offset: 10
+  checksum_offset: 14
+  checksum_inputs: [9, 10, 11]
+  steering_full_left: 0x00       # MEASURED 2026-12-09: full lock is 0x00 / 0xFF, not 0x40 / 0xC0
+  steering_center: 0x80
+  steering_full_right: 0xFF
+  invert_steering: false
+  throttle_stop: 0x80
+  throttle_max: 0xC0
+
+timing:
+  heartbeat_hz: 20.0
+  max_frame_age_ms: 120          # the pilot accounts for the delay itself; frames queued on the
+                                 # PC longer than this are skipped (a newer one is waiting)
+  processing_size: [320, 180]    # small copy for the screen; perception uses the full frame
+
+safety:
+  watchdog_hz: 50.0
+  loop_stall_timeout_s: 0.30     # moving: a control-loop gap this long stops the car
+  still_stall_timeout_s: 2.5     # standing still (zero throttle for still_after_s): laptop
+                                 # hiccups of 1.4-1.5 s were seen at standstill on 2026-12-20
+  still_after_s: 0.6
+  frame_timeout_s: 1.0
+  stop_burst_count: 10
+  stop_burst_interval_s: 0.02
+
+race:
+  duration_s: 0                  # 0 = no time limit (test drives)
+  straight_speed: 45             # not used by the live pilot (it plans speed in m/s, see live:)
+  turn_speed: 45
+  speed_step: 1
+  speeds_file: speeds.json
+
+logging:
+  level: INFO
+  json: false
+  record_dir: runs
+  record_camera: true            # raw video to runs/<time>/camera.mp4, for replay
+  record_stop_views: false
+
+# --- The car's camera (camera/model.py). Fitted on labeled real frames in Milestone 3. ---
+camera:
+  model: fisheye                 # the real lens is a wide fisheye
+  width_px: 1280                 # MEASURED: the RTSP stream is 1280x720
+  height_px: 720
+  fps: 25.0                      # MEASURED 2026-12-16 (the mp4 header's 30 is wrong)
+  # FITTED 2026-12-18 (milestone 5, python -m rc_autodrive.camera.fit) to 6 real start frames
+  # of board_1217: the projected side lines sit on the real ones, 3.5-3.7 px rms at 640x360.
+  height_m: 0.030                # lens above the board (fits gave 3.02-3.06 cm)
+  pitch_deg: -1.65               # looks slightly up: the horizon is a bit below mid-frame
+  hfov_deg: 100.0                # fits gave 96-107 deg with about the same error: lines only
+                                 # straight ahead cannot pin it down (needs frames in a bend)
+  forward_m: 0.0                 # ASSUMED
+  distortion: [0.0, 0.0, 0.0, 0.0]   # k1..k4 not separable from hfov with these frames
+
+# --- The painted lane on the board ---
+lane:
+  # One range for all three boards, so the same settings drive each of them:
+  #   white_1 (board #1): side lines 8.4-14.5 cm apart, median 10.5 (photo)
+  #   pink_1  (board #4): 11-16 cm apart (photo)
+  #   board_1217: 11-14 cm apart (Kfir, 2026-12-18)
+  # The perception measures w at every step along the lane; these bound it.
+  half_width_m: 0.055            # start value
+  half_width_min_m: 0.050        # 10 cm apart. SET PER BOARD: board_1217 (11-14 cm) 0.050; white_1 and pink_1
+                                 # 0.040 (their hairpins). Too small lets the finder take the middle dashes for a side line (2026-12-21)
+  half_width_max_m: 0.080        # 16 cm apart
+  line_width_m: 0.005            # about half a cm
+  dash_m: 0.05                   # (simulator only; each board file has its own)
+  gap_m: 0.05
+  edge_margin_m: 0.035           # 2-5 cm, side line to board edge
+
+# --- The live fast run (control/live_pilot.py, perception/live_lane.py) ---
+live:
+  latency_s: 0.72                # MEASURED 0.62-0.80 s (2026-12-15..18): command -> motion in video
+  video_delay_s: 0.45            # lens -> PC part of it (ASSUMED split; only the total is measured)
+  car_half_width_m: 0.022        # ASSUMED: measure the car's body width and put half here
+  line_margin_m: 0.008           # paper kept between the body and a side line
+  speed_max_mps: 0.12            # top speed where a long clear lane is seen
+  speed_min_mps: 0.07            # floor while driving (below ~0.06 m/s the real car stalls)
+  lat_accel_mps2: 0.35           # corner speed limit: v^2 x curvature
+  lookahead_m: 0.07              # aim point past the predicted pose ...
+  lookahead_s: 0.15              # ... plus this much driving time
+  reach_margin_m: 0.03           # seen lane needed beyond the aim point (else slow down)
+  lost_slow_s: 0.25              # no lane this long: crawl
+  lost_stop_s: 0.8               # no lane this long: stop, look again on still frames
+  restart_frames: 3
+  max_turn_rate_dps: 400.0
+  line_contrast: 0.22            # black line = this much darker than the board beside it
+  middle_gap_max_m: 0.065        # SET PER BOARD: longest gap between middle dashes + 5 mm.
+                                 # white_1 and pink_1: 0.026; the newer 12-17 white board (6 cm gaps): 0.065
+                                 # (brightness = the brightest color channel, so pink paper
+                                 # counts as bright as white paper)
+  min_reach_m: 0.10
+  birdseye_res_m: 0.004
+  view_far_m: 0.45               # how far ahead the lane is followed: corners must show >= one delay (0.72 s) before the car is there
+  view_half_m: 0.30
+
+# --- Simulator (python -m rc_autodrive --config config.center.yaml --backend sim) ---
+sim:
+  board: board_1217                 # white_1 (white board #1), pink_1 (pink board #4), board_1217
+
+# --- How the simulated car moves (milestone 3). The calibration run (milestone 4) replaces
+# the ASSUMED values with measured ones. ---
+simcar:
+  # MEASURED 2026-12-18 18:29 one-run calibration (runs/20261218_182945), fresh battery
+  # on the board; values marked ASSUMED were not measurable in that run.
+  command_delay_s: 0.27          # ASSUMED split of the MEASURED 0.64 s total
+  video_delay_s: 0.45            # with command_delay 0.27 = the MEASURED 0.72 s total
+  # MEASURED up to 34 %; above it ASSUMED: the 12-15 curve shifted down by the lower start
+  speed_curve: [[24, 0.06], [29, 0.15], [34, 0.20], [45, 0.40], [60, 0.55], [100, 0.76]]
+  breakaway_pct: 26.0            # MEASURED: 24 % moves it only sometimes, 29 % always
+  keep_rolling_pct: 18.0         # MEASURED
+  speed_tau_s: 0.10              # MEASURED 0.04-0.14 (noisy)
+  coast_decel_mps2: 1.4          # MEASURED
+  right_lock_radius_m: 0.20    # 2026-12-20 chosen from the 12-16 held full-lock turns (Kfir: use the calibrations).
+                                 # NOT SETTLED - a full-lock circle (half its diameter) would settle it.
+                                 # 12-18 odometry: 0.20 in 0.5 s moves (wheel still turning in);
+                                 # 12-16 board turn rates: full right ~79 deg/s at ~0.07-0.10 m/s
+                                 # = 5-7 cm. The boards' 10-11 cm middle-line bends (white_1 U-turns,
+                                 # pink corners) need ~0.10 or tighter, and the real car drove them.
+  # MEASURED 2026-12-16 18:55 calibration drive (longer moves): [command % from center, share of full right lock]
+  steer_right: [[0, 0], [10, 0.21], [14, 0.29], [20, 0.39], [28, 0.55], [40, 0.68], [65, 0.95], [100, 1.0]]
+  steer_left: [[0, 0], [5, 0.04], [10, 0.08], [14, 0.10], [20, 0.20], [28, 0.38], [40, 0.65], [65, 0.81], [100, 0.80]]
+  pull_dps: -4.0                 # MEASURED -2.4 (12-18) and -9 (12-16): drifts right
+  pull_ref_mps: 0.10
+  steer_full_s: 0.15             # ASSUMED
+  speed_noise: 0.15              # MEASURED spread 0.8 is mostly odometry error; ASSUMED
+  steer_noise: 0.10
+  battery: 1.0
+  seed: 0
