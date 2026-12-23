@@ -39,7 +39,8 @@ YELLOW, MAGENTA, ORANGE, GREY = (0, 230, 255), (255, 0, 255), (0, 140, 255), (15
 PHASE_NAMES = {0: ("DRIVE", (0, 220, 0)), 1: ("MEMORY - lane not seen", (0, 220, 255)),
                2: ("CRAWL - lane not seen", (0, 160, 255)), 3: ("STOPPED - looking", (0, 0, 255)),
                4: ("idle", (200, 200, 200)), 5: ("CREEP - looking", (0, 80, 255)),
-               6: ("BLIND TURN - full lock", (255, 0, 255))}
+               6: ("BLIND TURN - full lock", (255, 0, 255)),
+               7: ("CORNER - full lock, held", (255, 200, 0))}
 
 
 def _top(pts: npt.ArrayLike) -> npt.NDArray[np.int32]:
@@ -65,6 +66,30 @@ def _in_taken(view: dict[str, object], pts: npt.NDArray[np.float64] | None) -> n
     if pts is None or pt is None or pa is None or len(pts) == 0:
         return None
     return pt.to_car(pa.to_board(pts))  # type: ignore[attr-defined]
+
+
+def _laps(canvas: npt.NDArray[np.uint8], pilot: "LivePilot") -> None:
+    """Run timer and laps, top right in the camera panel; the last run's stay after a stop."""
+    from rc_autodrive.telemetry.laps import clock_text
+    lap = pilot.lap_counter
+    x0, y0 = CAM_W - 250, 10
+    sub = canvas[y0:y0 + 142, x0:CAM_W - 10]
+    sub[:] = (sub * 0.3).astype(np.uint8)
+    def put(s: str, x: int, y: int, scale: float, col: tuple[int, int, int], thick: int = 1) -> None:
+        cv2.putText(canvas, s, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, col, thick, cv2.LINE_AA)
+    white, grey = (255, 255, 255), (190, 190, 190)
+    put("TIME", x0 + 10, y0 + 32, 0.5, grey)
+    put(clock_text(lap.run_s), x0 + 80, y0 + 36, 1.0, white, 2)
+    put("LAPS", x0 + 10, y0 + 70, 0.5, grey)
+    if not lap.can_count:
+        put("cannot tell", x0 + 80, y0 + 70, 0.6, (0, 160, 255))
+        put("start view too plain", x0 + 10, y0 + 100, 0.5, grey)
+        return
+    put(str(lap.laps), x0 + 80, y0 + 74, 1.0, (0, 220, 0) if lap.laps else white, 2)
+    put(f"this lap {clock_text(lap.lap_s)}", x0 + 10, y0 + 102, 0.55, white)
+    if lap.lap_times:
+        put(f"last {clock_text(lap.lap_times[-1])}   best {clock_text(min(lap.lap_times))}",
+            x0 + 10, y0 + 128, 0.55, white)
 
 
 def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
@@ -225,15 +250,20 @@ def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDAr
     name, col = PHASE_NAMES.get(phase, ("?", (255, 255, 255)))
     _text(canvas, name, (16, y0 + 38), 0.95, col, 2)
     cmd = view.get("cmd")
+    edge = view.get("edge")
     rows = [f"how the lane was found: {view.get('mode', '') or '-'}",
             f"lane seen {track.reach_m * 100:4.0f} cm   width {np.median(track.half_width) * 200:4.1f} cm"
             if track is not None else "lane seen: none",
             f"lost for {min(float(view.get('lost_for', 0.0)), 99.9):4.1f} s   misreads rejected {view.get('jumps', 0)}"
             + ("   blind side: " + ("LEFT" if float(view.get('blind', 0)) > 0 else "RIGHT")
                if float(view.get("blind", 0.0)) != 0.0 else ""),
-            f"speed (model) {float(view.get('v', 0.0)) * 100:4.1f} cm/s   finder {float(view.get('finder_ms', 0.0)):4.1f} ms"]
+            f"speed (model) {float(view.get('v', 0.0)) * 100:4.1f} cm/s   finder {float(view.get('finder_ms', 0.0)):4.1f} ms",
+            "board edge ahead: none near" if not isinstance(edge, tuple) else
+            f"board edge {edge[0] * 100:3.0f} cm ahead when this command lands"
+            + (" (at a slant)" if edge[2] < 55.0 else " - corner " + (
+                "LEFT" if edge[1] > 0 else "RIGHT" if edge[1] < 0 else "?"))]
     for k, s_ in enumerate(rows):
-        _text(canvas, s_, (16, y0 + 70 + 24 * k), 0.55)
+        _text(canvas, s_, (16, y0 + 64 + 22 * k), 0.55)
     if isinstance(cmd, DriveCommand):
         # wheel gauge: 0 full left .. 100 full right
         gx, gy, gw = 16, y0 + 180, 330
@@ -272,4 +302,5 @@ def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDAr
             cv2.polylines(canvas, [np.array(tl, np.int32)], False, (0, 200, 0), 1, cv2.LINE_AA)
     _text(canvas, f"last {HIST_S:.0f} s:  wheel (orange, up = left)   throttle (green)   "
                   "strip: lane seen / not seen / blind turn", (cx0, cy0 + 16), 0.45)
+    _laps(canvas, pilot)
     return canvas

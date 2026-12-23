@@ -101,9 +101,16 @@ live:
   video_delay_s: 0.45            # lens -> PC part of it (ASSUMED split; only the total is measured)
   car_half_width_m: 0.022        # ASSUMED: measure the car's body width and put half here
   line_margin_m: 0.008           # paper kept between the body and a side line
-  speed_max_mps: 0.12            # top speed where a long clear lane is seen
-  speed_min_mps: 0.07            # floor while driving (below ~0.06 m/s the real car stalls)
+  speed_max_mps: 0.17            # top speed on straights (the car slows down before corners by itself)
+  speed_min_mps: 0.15            # corners, and where the lane is unclear. Keep it low: it is what the car brakes to
   lat_accel_mps2: 0.35           # corner speed limit: v^2 x curvature
+  corner_turn_m: 0.215           # SET PER BOARD: 12-17 board 0.215; white_1 and pink_1: 0 = off (their hairpins at
+                                 # the edge confuse it in the simulator). Corner at the board's edge: full lock when the edge is this far ahead as the wheels
+                                 # react. MEASURED 2026-12-22: 0.21-0.22 came out centered, 0.19 near the outer
+                                 # line, 0.10-0.12 off the board. Cuts the inside line: lower it. Runs wide: raise it
+  corner_slow_m: 0.06            # slow to speed_min_mps this much before that
+  corner_side: right             # SET PER BOARD AND DRIVING DIRECTION: way the corners at the board's edge turn
+                                 # (right, left or both). 12-17 board driven clockwise: all right. Other way round: left
   lookahead_m: 0.07              # aim point past the predicted pose ...
   lookahead_s: 0.15              # ... plus this much driving time
   reach_margin_m: 0.03           # seen lane needed beyond the aim point (else slow down)

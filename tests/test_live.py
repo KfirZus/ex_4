@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -120,3 +121,98 @@ def test_live_view_draws_driving_and_idle(cfg) -> None:
     assert shown.shape == (860, 1680, 3)
     top = shown[:630, 1120:].astype(int)
     assert np.sum((top[..., 1] - top[..., 0] > 25) & (top[..., 1] - top[..., 2] > 25)) > 3000   # the green lane
+
+
+@pytest.mark.parametrize("ahead", [0.22, 0.18, 0.12])
+def test_board_edge_ahead_at_a_right_corner(cfg, ahead: float) -> None:
+    """2026-12-22 real runs: the last corner was seen too late to turn at speed. The board's
+    edge ahead, and the side the board goes on to, must show well before the corner."""
+    board = Board.load("board_1217", cfg.lane)
+    r = Renderer(board, cfg.camera, (640, 360))
+    f = _finder(cfg, board)
+    dist = []
+    for s in (2.48 - ahead, 2.50 - ahead):
+        f.find(r.render(board.pose_at(s, 0.0, 0.0), Effects.real_like(5)).image)
+        e = f.edge_ahead()
+        assert e is not None and e[1] == -1.0 and e[2] >= 55.0 and e[0] < 0.45
+        dist.append(e[0])
+    assert 0.005 < dist[0] - dist[1] < 0.045         # 2 cm further on: about 2 cm closer
+
+
+def _painted(cfg, paint) -> np.ndarray:
+    """A camera picture of flat ground colored by ``paint(x ahead, y left) -> BGR``."""
+    from rc_autodrive.perception.live_lane import _model
+    w, h = 1280, 720
+    u, v = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+    xy, ok = _model(cfg.camera, w, h).pixel_to_ground(np.stack([u.ravel(), v.ravel()], axis=1))
+    img = np.full((w * h, 3), 70.0)
+    img[ok] = paint(xy[ok, 0], xy[ok, 1])
+    noise = np.random.default_rng(3).normal(0.0, 1.5, img.shape)
+    return np.clip(img + noise, 0, 255).reshape(h, w, 3).astype(np.uint8)
+
+
+def _edge_of(cfg, img: np.ndarray):
+    f = LiveLaneFinder(cfg.camera, cfg.lane)
+    f.find(img)
+    return f._mask_edge(f.last_sample), f.edge_ahead()
+
+
+@pytest.mark.parametrize("dist", [0.36, 0.32, 0.28])
+def test_board_edge_in_dark_light(cfg, dist: float) -> None:
+    """2026-12-22 23:01 run, last corner: floor on the left as bright as the paper, so the board
+    mask leaks out over it and shows no edge. The front of the paper ahead must still show."""
+    def paint(x, y):
+        c = np.tile([124.0, 131.0, 142.0], (len(x), 1))                    # paper
+        c[(y > 0.08) | (x > dist + 0.25)] = [118.0, 128.0, 140.0]          # floor, nearly the same
+        ahead = np.clip((x - dist) / 0.02, 0.0, 1.0)[:, None] * np.clip((0.10 - y) / 0.04, 0.0, 1.0)[:, None]
+        c += ahead * (np.array([98.0, 116.0, 133.0]) - c)                  # floor ahead: a little darker
+        line = ((np.abs(y - 0.055) < 0.0015) & (x < dist - 0.05)) | (
+            (np.abs(x - dist + 0.05) < 0.0015) & (y < 0.055))              # the outer line, round the corner
+        c[line] = 60.0
+        return c
+    mask, edge = _edge_of(cfg, _painted(cfg, paint))
+    assert mask is None or mask[1] == 0.0 or mask[2] < 55.0 or mask[0] > dist + 0.05    # as on the real run
+    assert edge is not None and abs(edge[0] - dist) < 0.03 and edge[1] == -1.0 and edge[2] >= 55.0
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_shadow_on_the_board_is_no_edge(cfg, shadow: bool) -> None:
+    """2026-12-22 22:41 run: a shadow across the board was taken for its edge, and the car
+    turned. The lane's lines run on into a shadow; at the real edge they turn before it."""
+    def paint(x, y):
+        c = np.tile([175.0, 180.0, 182.0], (len(x), 1))
+        c[x > 0.29] = [60.0, 85.0, 95.0]
+        side = (np.abs(np.abs(y) - 0.055) < 0.0015) & (x < (0.29 if shadow else 0.24))
+        across = (np.abs(x - 0.24) < 0.0015) & (y < 0.055)
+        c[side if shadow else side | across] = 40.0
+        return c
+    _, edge = _edge_of(cfg, _painted(cfg, paint))
+    assert (edge is None) if shadow else (edge is not None and abs(edge[0] - 0.29) < 0.03)
+
+
+def test_corner_side_setting(cfg) -> None:
+    """The board's corners all turn one way: the other side, misread, never starts a turn."""
+    from rc_autodrive.control.live_pilot import LivePilot
+    for want, seen, out in (("right", 1.0, 0.0), ("right", -1.0, -1.0), ("both", 1.0, 1.0)):
+        p = LivePilot(replace(cfg, live=replace(cfg.live, corner_side=want)), clock=lambda: 0.0)
+        p.finder.edge_ahead = lambda: (0.30, seen, 85.0)
+        for i in range(4):
+            e = p._edge_rest(i * 0.04, 0.0)
+        assert e is not None and e[1] == out
+    with pytest.raises(Exception, match="corner_side"):
+        from rc_autodrive.config import _validate_live
+        _validate_live(replace(cfg.live, corner_side="up"))
+
+
+def test_last_corner_at_top_speed(cfg) -> None:
+    """The last corner of the 12-17 board, driven up to at top speed: slow down, turn, stay on."""
+    from rc_autodrive.control.live_pilot import Phase
+    from rc_autodrive.sim.livetest import LiveScenario, run_live
+    cfg = replace(cfg, live=replace(cfg.live, speed_max_mps=0.15, speed_min_mps=0.07))   # not the tuned ones
+    res = run_live(cfg, Board.load("board_1217", cfg.lane),
+                   LiveScenario("last corner", start_s=2.10, car={"right_lock_radius_m": 0.145}),
+                   laps=0.25, max_s=20.0)
+    assert res.off_board_at is None and res.laps >= 0.25
+    turn = [t for t in res.trace if t[6] == Phase.CORNER]
+    assert turn and max(t[4] for t in res.trace) > 0.12        # it was driving fast ...
+    assert turn[-1][4] < 0.09                                  # ... and slow in the corner

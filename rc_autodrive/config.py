@@ -235,6 +235,9 @@ class LiveConfig:
     speed_max_mps: float = 0.22       # top speed on a long clear straight
     speed_min_mps: float = 0.07       # never slower while driving (the car stalls below ~0.06)
     lat_accel_mps2: float = 0.35      # corner speed: v^2 * curvature <= this
+    corner_turn_m: float = 0.215      # board edge this far ahead when the wheels react: full lock (0 = off)
+    corner_slow_m: float = 0.06       # drop to speed_min this much before that
+    corner_side: str = "both"         # way the corners at the board's edge turn: right, left or both
     lookahead_m: float = 0.07         # pure pursuit: aim this far past the predicted pose ...
     lookahead_s: float = 0.15         # ... plus this many seconds of driving
     reach_margin_m: float = 0.03      # keep this much seen lane beyond the aim point
@@ -326,6 +329,10 @@ def _validate_live(c: LiveConfig) -> None:
             raise ConfigError(f"live.{name} must be positive")
     if c.line_margin_m < 0 or c.lookahead_s < 0 or c.reach_margin_m < 0:
         raise ConfigError("live: line_margin_m, lookahead_s and reach_margin_m must not be negative")
+    if not 0 <= c.corner_turn_m <= 0.4 or not 0 <= c.corner_slow_m <= 0.4:
+        raise ConfigError("live: corner_turn_m and corner_slow_m must be 0 to 0.4 m")
+    if c.corner_side not in ("right", "left", "both"):
+        raise ConfigError("live.corner_side must be right, left or both")
     if c.lost_stop_s < c.lost_slow_s or c.restart_frames < 1:
         raise ConfigError("live: need lost_stop_s >= lost_slow_s and restart_frames >= 1")
 

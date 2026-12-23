@@ -25,6 +25,13 @@ log = logging.getLogger(__name__)
 
 KEY_GUIDE = "G start | X stop | M auto/manual | 1/2 straight -/+ | 3/4 turn -/+ | WASDC SPACE manual | P shot | Q quit"
 VIEW_PERIOD_S = 1.0 / 15.0
+# The window gets letters, not keys: with Windows on Hebrew, the G key arrives as the Hebrew
+# letter on it (code page 1255) and nothing worked (2026-12-23). Hebrew letter -> the same key.
+HEBREW_KEYS = dict(zip(
+    "/'\u05e7\u05e8\u05d0\u05d8\u05d5\u05df\u05dd\u05e4"      # q w e r t y u i o p
+    "\u05e9\u05d3\u05d2\u05db\u05e2\u05d9\u05d7\u05dc\u05da"        # a s d f g h j k l
+    "\u05d6\u05e1\u05d1\u05d4\u05e0\u05de\u05e6",                     # z x c v b n m
+    "qwertyuiopasdfghjklzxcvbnm"))
 MANUAL_STEER_STEP = 5.0  # steering units per key press in manual mode
 
 
@@ -92,7 +99,8 @@ class App:
 
     def handle_key(self, key: int) -> bool:
         """Apply one key press. Returns False when the operator wants to quit."""
-        ch = chr(key).lower() if 0 <= key < 256 else ""
+        ch = bytes([key]).decode("cp1255", errors="ignore").lower() if 0 <= key < 256 else ""
+        ch = HEBREW_KEYS.get(ch, ch)
         manual = self.loop.manual
         if key == 27 or ch == "q":
             return False
@@ -102,9 +110,9 @@ class App:
             self.emergency_stop()
         elif ch == "m":
             log.info("mode", extra={"mode": self.race.toggle_manual().value})
-        elif ch in "12":
+        elif ch and ch in "12":
             self.race.adjust_straight(-1 if ch == "1" else 1)
-        elif ch in "34":
+        elif ch and ch in "34":
             self.race.adjust_turn(-1 if ch == "3" else 1)
         elif ch == "a":
             self.loop.set_manual(DriveCommand(manual.steering - MANUAL_STEER_STEP, manual.speed))
@@ -118,6 +126,8 @@ class App:
             self.loop.set_manual(DriveCommand(manual.steering, 0.0))
         elif ch == "p":
             self._screenshot()
+        else:
+            log.warning("key not used", extra={"code": key})
         return True
 
     def _screenshot(self) -> None:
