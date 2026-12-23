@@ -20,6 +20,12 @@ Every frame:
 5. **Speed** from what is known: the car may only go as fast as the lane it has seen
    lets it keep aiming at seen lane after the whole delay, and slower in bends.
 
+**Corners at the board's edge** are taken by the edge itself: the board ends straight ahead
+and goes on to one side. That shows from 30-45 cm away, long before the lane can be followed
+round the corner. The car slows before it, starts the turn when the edge will be
+``corner_turn_m`` away *at the moment the wheels react* (so earlier the faster it goes), and
+holds full lock until the next stretch of lane is seen.
+
 If the lane is not seen, the pilot keeps driving on the lane it remembers (moved with
 the car's predicted motion) and slows to a crawl. Lost in a curve, it keeps turning
 into the curve at full lock until it sees the lane again (at most BLIND_MAX_S);
@@ -37,6 +43,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
+import cv2
 import numpy as np
 import numpy.typing as npt
 
@@ -47,6 +54,7 @@ from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame, Mode
 from rc_autodrive.perception.live_lane import LaneTrack, LiveLaneFinder
 from rc_autodrive.sim.car import SimCar
+from rc_autodrive.telemetry.laps import LapCounter, clock_text
 from rc_autodrive.world.pose import Pose
 
 FloatArray = npt.NDArray[np.float64]
@@ -70,6 +78,19 @@ BLIND_LOOK_S = 1.5        # ... not older than this
 SHORT_CURVE_M = 0.02      # a lane piece this long, too short to drive by, still says which way a corner goes
 KAPPA_MEDIAN = 5          # frames the steering is a median of: one misread frame must not turn the wheel
 log = logging.getLogger(__name__)
+EDGE_FRAMES = 5           # the board's edge ahead: median over this many frames ...
+EDGE_MIN = 3              # ... at least this many of them seen ...
+EDGE_MAX_S = 0.5          # ... none older than this
+EDGE_SIDE_S = 1.0         # the side it goes on to is remembered this long: often unclear for a few frames
+EDGE_ACROSS_DEG = 55.0    # the edge runs this much across the view: a corner. Less: driving along it at a slant
+EDGE_SUDDEN_M = 0.07      # an edge first noticed this much too late: believed only on the side already being turned to
+EDGE_SLANT_DEG = 30.0     # an edge running less across than this is beside the car, not ahead of it
+CORNER_FULL_DEG = 80.0    # the turn already commanded brings the car this far round: enough
+CORNER_YAW_DEG = 25.0     # the turn is held at least until the car should have turned this much
+CORNER_LANE_DEG = 5.0     # ... and the lane seen no longer points away from the turn (the old straight does)
+CORNER_CLEAR_S = 0.3      # ... or, this long after the turn shows, a straight lane with no edge near
+STRAIGHT_DEG = 20.0       # lane ahead bending less than this: a straight, top speed allowed
+STRAIGHT_KAPPA = 0.3      # ... while steering less than this share of full lock
 KICK_S = 0.4              # start-up throttle held this long after the model starts rolling
 
 
@@ -81,6 +102,7 @@ class Phase:
     IDLE = 4              # not in AUTO
     CREEP = 5             # stopped too long: creeping toward the remembered lane to see it
     BLIND = 6             # lane lost in a curve: full lock into it, slowest speed, until it is seen
+    CORNER = 7            # corner at the board's edge: full lock, held until the next stretch is seen
 
 
 @dataclass
@@ -162,6 +184,7 @@ class LivePilot:
         self.stops: list[int] = []          # the scenario runner counts these
         self.finished = False
         self.stop_reason = ""
+        self.lap_counter = LapCounter()     # kept after a stop, so the window still shows the result
         self._reset()
 
     # -- the car model, driven with every command sent -----------------------------
@@ -187,6 +210,13 @@ class LivePilot:
         self._blind_sign = 0.0                 # the curve being turned blind, + = left
         self._blind_since = 0.0
         self._kappas: collections.deque[float] = collections.deque(maxlen=KAPPA_MEDIAN)
+        # the board's edge ahead: (time, odometer there, side the board goes on to, deg across)
+        self._edges: collections.deque[tuple[float, float, float, float]] = collections.deque(maxlen=EDGE_FRAMES)
+        self._edge_sides: collections.deque[tuple[float, float]] = collections.deque(maxlen=60)
+        self._edge: tuple[float, float, float] | None = None   # (m left when this command acts, side, across)
+        self._corner_yaw = 0.0
+        self._corner_since = 0.0
+        self._corner_sign = 0.0
 
     def _advance(self, t_act: float) -> None:
         if self._t0 is None:
@@ -229,6 +259,9 @@ class LivePilot:
         now = self.clock()
         if race.mode is not Mode.AUTO:
             if self.phase != Phase.IDLE:
+                lap = self.lap_counter
+                log.info("run %s, laps %d%s", clock_text(lap.run_s), lap.laps,
+                         "".join(f", {clock_text(t)}" for t in lap.lap_times))
                 self._reset()
             return PilotOutput(DriveCommand.neutral(), False, {"phase": float(Phase.IDLE)})
         lc = self.lc
@@ -239,6 +272,13 @@ class LivePilot:
         pose_act = self.shadow.state.pose
         v_now = self.shadow.state.speed_mps
         self._poses = (pose_taken, pose_act)      # for the operator's view
+        if self.phase == Phase.IDLE:              # a new run
+            self.lap_counter = LapCounter()
+        try:
+            if self.lap_counter.update(frame.image, now, self.shadow.state.odometer_m, math.degrees(pose_act.yaw)):
+                log.info("lap %d: %s", self.lap_counter.laps, clock_text(self.lap_counter.lap_times[-1]))
+        except cv2.error:                         # the count must never stop the drive
+            log.exception("lap counter failed")
         self._target = None
         self.stats.frames += 1
 
@@ -276,6 +316,8 @@ class LivePilot:
                 # corner only the lane's first cm past the corner show (2026-12-22)
                 self._note_curve(track, now)
 
+        self._edge = self._edge_rest(now, self._odo_at(t_taken))
+
         # 2. the lane where the car will be when this command lands
         lane = self.memory.moved(pose_act) if self._memory_ok(now) and self.memory is not None else None
         drive_line: FloatArray | None = None
@@ -309,6 +351,8 @@ class LivePilot:
                     self.finished = True
                     self.stop_reason = "lane not found again"
                 return self._out(DriveCommand.neutral(), seen, track, lane, None)
+        if self._corner_turn(now, seen, track, pose_taken, pose_act):
+            return self._turn_blind(seen, track, lane)
         if self.phase == Phase.BLIND and not (self._good_run >= lc.restart_frames and drive_line is not None):
             if now - self._blind_since > BLIND_MAX_S:
                 return self._stop(seen, track, lane)
@@ -337,6 +381,11 @@ class LivePilot:
 
         assert drive_line is not None
         v_goal = self._speed(ahead, kmax)
+        if self._edge is not None and self._edge[2] >= EDGE_SLANT_DEG and (
+                self._edge[0] <= lc.corner_turn_m + lc.corner_slow_m):
+            v_goal = lc.speed_min_mps                 # a corner comes: slow down before it
+        elif lc.corner_turn_m > 0 and self._on_straight():
+            v_goal = lc.speed_max_mps                 # no corner within the delay's reach
         if self.phase == Phase.CRAWL:
             v_goal = lc.speed_min_mps
         dt = 1.0 / max(self.cfg.camera.fps, 1.0)
@@ -361,6 +410,74 @@ class LivePilot:
         out.debug.update({"offset_cm": off * 100.0, "heading_deg": math.degrees(head),
                           "level": ahead * 100.0})
         return out
+
+    # -- corners at the board's edge ----------------------------------------------------
+    def _edge_rest(self, now: float, odo_taken: float) -> tuple[float, float, float] | None:
+        """The board's edge ahead, over the last frames: (distance left when the command sent
+        now takes effect, side the board goes on to, degrees across the view), or None."""
+        if self.lc.corner_turn_m <= 0:
+            return None
+        e = self.finder.edge_ahead()
+        if e is not None:
+            # the side can be misread: one this board does not have counts as unclear
+            side = 0.0 if e[1] == {"right": 1.0, "left": -1.0}.get(self.lc.corner_side) else e[1]
+            self._edges.append((now, odo_taken + e[0], side, e[2]))
+            if side != 0.0:
+                self._edge_sides.append((now, side))
+        last = [x for x in self._edges if now - x[0] <= EDGE_MAX_S]
+        if len(last) < EDGE_MIN:
+            return None
+        sides = [s for t, s in self._edge_sides if now - t <= EDGE_SIDE_S]
+        lean = sum(sides)
+        side = math.copysign(1.0, lean) if len(sides) >= EDGE_MIN and abs(lean) >= 0.6 * len(sides) else 0.0
+        return (float(np.median([x[1] for x in last])) - self.shadow.state.odometer_m, side,
+                float(np.median([x[3] for x in last])))
+
+    def _corner_turn(self, now: float, seen: bool, track: LaneTrack, taken: Pose, act: Pose) -> bool:
+        """Start, hold or end the full-lock turn of a corner at the board's edge."""
+        if self.phase != Phase.CORNER:
+            e = self._edge
+            if (e is None or e[1] == 0.0 or e[2] < EDGE_ACROSS_DEG or e[0] > self.lc.corner_turn_m
+                    or self.phase in (Phase.STOPPED, Phase.CREEP, Phase.IDLE)):
+                return False
+            if e[0] < self.lc.corner_turn_m - EDGE_SUDDEN_M and self._curve_sign(now) != e[1]:
+                return False                          # an edge suddenly this close (beside the board, or
+                #                                       misread) is not a corner that was driven up to
+            self.phase = Phase.CORNER
+            self._corner_sign = self._blind_sign = e[1]
+            self._corner_since, self._corner_yaw = now, act.yaw
+            return True
+        if now - self._corner_since > BLIND_MAX_S:
+            self.phase = Phase.BLIND                  # its own time limit has long passed: stops
+            self._blind_since = self._corner_since
+            return False
+        if self._good_run < self.lc.restart_frames or not seen or len(track.center) < 3:
+            return True
+        turned = math.degrees(taken.yaw - self._corner_yaw) * self._corner_sign
+        v = track.center[min(4, len(track.center) - 1)] - track.center[0]
+        points = math.degrees(math.atan2(v[1], v[0])) * self._corner_sign     # + = into the turn
+        # the model may be wrong about how far the car turned: a lane straight ahead with no
+        # edge near, once the turn has had time to show in the picture, ends it as well; so
+        # does any lane once the turn already commanded should bring the car round
+        coming = math.degrees(act.yaw - self._corner_yaw) * self._corner_sign
+        open_ahead = (self._edge is None or self._edge[2] < EDGE_SLANT_DEG
+                      or self._edge[0] > self.lc.corner_turn_m + self.lc.corner_slow_m)
+        clear = open_ahead and (coming >= CORNER_FULL_DEG or (
+            abs(points) < STRAIGHT_DEG and now - self._corner_since > self.lc.latency_s + CORNER_CLEAR_S))
+        if not clear and (turned < CORNER_YAW_DEG or points < -CORNER_LANE_DEG):
+            return True                               # not round yet, or still the stretch before the corner
+        self.phase = Phase.DRIVE
+        self._blind_sign = 0.0
+        self._edges.clear()
+        self._edge_sides.clear()
+        return False
+
+    def _on_straight(self) -> bool:
+        """Lane seen in the last frames and running straight on, the wheel near the middle."""
+        if self._good_run < self.lc.restart_frames or not self._curve or len(self._kappas) < KAPPA_MEDIAN:
+            return False
+        bend = float(np.median([a for _, a in list(self._curve)[-KAPPA_MEDIAN:]]))
+        return abs(bend) < STRAIGHT_DEG and abs(float(np.median(self._kappas))) < STRAIGHT_KAPPA * self.k_car
 
     # -- pieces -----------------------------------------------------------------------
     def _note_curve(self, track: LaneTrack, now: float) -> None:
@@ -530,6 +647,7 @@ class LivePilot:
                      "mode": getattr(self.finder, "last_mode", ""), "finder_ms": self.finder.last_ms,
                      "v": self.shadow.state.speed_mps, "kappa": self.model.curvature_of(cmd.steering),
                      "lost_for": now - self._last_seen_t, "blind": self._blind_sign,
+                     "edge": self._edge,
                      "jumps": self.stats.jumps_rejected, "seen": seen}
         self.history.append((now, cmd.steering, cmd.speed, seen, int(self.phase)))
         return PilotOutput(cmd, seen, {"phase": float(self.phase), "stops": float(self.stats.stops),

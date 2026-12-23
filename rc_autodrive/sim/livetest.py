@@ -99,6 +99,11 @@ def narrowest(board: Board) -> float:
     return NARROWEST.get(board.name, 0.040)
 
 
+# live: corner_turn_m per board (config.live.yaml). Boards not named: 0 = off. white_1's
+# hairpins at the board's edge turned the car back on itself with it (2026-12-22)
+EDGE_CORNERS = {"board_1217"}
+
+
 def run_live(cfg: AppConfig, board: Board, sc: LiveScenario, laps: float = 2.0,
              max_s: float = 240.0, size: tuple[int, int] = (640, 360), video: Path | None = None,
              pilot_ms: float = 30.0) -> LiveResult:
@@ -113,6 +118,8 @@ def run_live(cfg: AppConfig, board: Board, sc: LiveScenario, laps: float = 2.0,
     now = [0.0]
     # the pilot is told the board's longest middle-line gap and its narrowest lane, as
     # Kfir sets them per board
+    if board.name not in EDGE_CORNERS:
+        cfg = replace(cfg, live=replace(cfg.live, corner_turn_m=0.0))
     cfg = replace(cfg, live=replace(cfg.live, middle_gap_max_m=board.lane.gap_m + 0.005),
                   lane=replace(cfg.lane, half_width_min_m=narrowest(board)))
     pilot = LivePilot(cfg, clock=lambda: now[0])

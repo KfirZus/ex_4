@@ -73,6 +73,40 @@ CORNER_MIN_DEG = 40.0     # ... and taken as a corner's outer line when it runs 
 LANE_TURN_MAX_DEG = 160.0   # a lane seen turning more than this is curled stray marks
 SIDE_TURN_MAX_DEG = 110.0   # a side line followed turns at most this much (a 90-degree corner and some)
 EXTEND_MIN_M = 0.03       # a side line followed on past the lane's end must add this much
+EDGE_COLS = (-0.06, -0.045, -0.03, -0.015, 0.0, 0.015, 0.03, 0.045, 0.06)   # the board's edge ahead: looked for along these columns (y) ...
+EDGE_NEAR_M = 0.06        # ... from here ...
+EDGE_FAR_M = 0.50         # ... to here
+EDGE_UP_PX = 26           # the exact edge: looked for this far up the picture from the mask's edge (720-row picture) ...
+EDGE_DOWN_PX = 12         # ... and this far down
+EDGE_CLOSE_PX = 9         # dark lines thinner than this are closed away first
+EDGE_STEP = 18.0          # least color change (three channels summed) that is an edge
+EDGE_CLEAR_DEG = 55.0     # an edge the board mask puts at least this far across the view, with its side known, is clear
+EDGE_SIDE_DEG = 35.0      # ... and the side it gives holds from here on: more along the car, it is the board's side edge
+EDGE_SIDE_M = 0.30        # how far to either side the board is followed just before that edge
+EDGE_SIDE_MORE_M = 0.05   # the board must go on this much further to one side to name the corner's side
+# The same edge, looked for as one wide straight front where the color steps down from paper to
+# floor. The board mask needs a clear edge all round the board; in darker light it leaks out onto
+# floor as bright as the paper and shows no edge at all (2026-12-22, 23:01 run, last corner).
+# Rows are even in 1/distance, which is even in picture rows.
+FRONT_RHO = np.arange(1.7, 7.0, 0.05)     # 1 / distance ahead (59 cm .. 14 cm), 1/m
+FRONT_COLS, FRONT_SUB = 41, 3             # columns across the view, each the mean of this many rays
+FRONT_ETA = 0.61                          # tangent of the outermost ray's angle
+FRONT_DEG = np.arange(-35.0, 36.0, 7.0)   # how far the front may lie off straight across
+FRONT_ROWS, FRONT_GAP = 5, 2              # rows compared on either side of the front, and left out at it
+FRONT_CLOSE = 7                           # dark lines thinner than this many rows are closed away
+FRONT_STEP = 0.05         # a column shows the front when its color falls by this share there ...
+FRONT_MEAN = 0.07         # ... and the columns straight ahead must fall by this much on average
+FRONT_MID, FRONT_MID_SHARE = 0.10, 0.75   # straight ahead: rays this close to the middle; share that must show it
+FRONT_SHARE = 0.4         # a nearer front counts when it falls by at least this share of the strongest one
+FRONT_MIN_COLS = 12       # columns in a row (one miss allowed to each side) that must show it
+FRONT_SIDE_M = (0.10, 0.22)   # which side the board goes on to: the front is looked for this far out
+FRONT_SIDE_SHARE = 0.35   # ... and falls on the other side by less than this share
+FRONT_PAST_M = 0.03       # a front this much past the edge the board mask sees is not the board's
+SHADOW_NEAR_M, SHADOW_FAR_M, SHADOW_ROWS = 0.012, 0.056, 12   # a line running into the edge: looked for this far before it (longer than a pen mark there)
+SHADOW_COLS_M = 0.09      # ... this far to either side
+SHADOW_LINE_PX = 11       # ... thinner than this across (mm)
+SHADOW_LINE_DARK = 0.12   # ... darker than the paper beside it by this share
+SHADOW_SHIFT_PX = 3       # ... and moving at most this far to the side from one row to the next (mm)
 SIDE_FOLLOW_BELOW_M = 0.08   # three-line march shorter than this: try following one side line
 
 
@@ -230,6 +264,25 @@ def _bev_maps(camera: CameraConfig, w: int, h: int
     mapx = np.where(ok, uv[:, 0], -10.0).reshape(X.shape).astype(np.float32)
     mapy = np.where(ok, uv[:, 1], -10.0).reshape(X.shape).astype(np.float32)
     return mapx, mapy, ok.reshape(X.shape)
+
+
+@lru_cache(maxsize=4)
+def _front_maps(camera: CameraConfig, w: int, h: int
+                ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], FloatArray,
+                           npt.NDArray[np.intp], npt.NDArray[np.bool_]]:
+    """For ``_front_edge``, once per camera: the camera pixel of every (1/distance, ray), the
+    columns' ray tangents, and for every line tried (angle, distance) its row in each column."""
+    rays = np.linspace(-FRONT_ETA, FRONT_ETA, FRONT_COLS * FRONT_SUB)
+    R, E = np.meshgrid(FRONT_RHO, rays, indexing="ij")
+    uv, ok = _model(camera, w, h).ground_to_pixel(np.stack([(1.0 / R).ravel(), (E / R).ravel()], axis=1))
+    mapx = np.where(ok, uv[:, 0], -10.0).reshape(R.shape).astype(np.float32)
+    mapy = np.where(ok, uv[:, 1], -10.0).reshape(R.shape).astype(np.float32)
+    eta = rays.reshape(FRONT_COLS, FRONT_SUB).mean(axis=1)
+    # the ground line x = d + y tan(a) is the straight line rho = (1 - eta tan(a)) / d here
+    rho = np.stack([(1.0 - math.tan(math.radians(a)) * eta[None, :]) * FRONT_RHO[:, None] for a in FRONT_DEG])
+    row = np.round((rho - FRONT_RHO[0]) / (FRONT_RHO[1] - FRONT_RHO[0])).astype(np.intp)
+    edge = FRONT_ROWS + FRONT_GAP
+    return mapx, mapy, eta, np.clip(row, 0, len(FRONT_RHO) - 1), (row >= edge) & (row < len(FRONT_RHO) - edge)
 
 
 @lru_cache(maxsize=4)
@@ -527,6 +580,166 @@ class LiveLaneFinder:
                 self.last_mode = "corner: outer line only"
         self.last_ms = (time.perf_counter() - t0) * 1000.0
         return track
+
+    def edge_ahead(self) -> tuple[float, float, float] | None:
+        """The board's edge straight ahead in the last picture: (distance m, side the board
+        goes on to: +1 left, -1 right, 0 unclear, how far across the view the edge runs: 90 deg =
+        straight across, 0 = along the car), or None when no edge is seen ahead.
+
+        A corner at the board's edge shows this way long before the lane can be followed
+        round it: the board ends ahead, and goes on to one side only. Read from the board
+        mask; when that does not give a clear answer, from the front of the paper itself."""
+        sample = self.last_sample
+        if sample is None:
+            return None
+        edge = self._mask_edge(sample)
+        if edge is None or edge[1] == 0.0 or edge[2] < EDGE_CLEAR_DEG:
+            front = self._front_edge(sample)
+            # a front past the edge the mask sees is something on the floor behind the board
+            if front is not None and (edge is None or front[0] <= edge[0] + FRONT_PAST_M):
+                keep = edge is not None and edge[1] != 0.0 and edge[2] >= EDGE_SIDE_DEG
+                edge = (front[0], edge[1], front[2]) if edge is not None and keep else front
+        if edge is not None and self._line_runs_into(sample, edge[0]):
+            return None
+        return edge
+
+    def _line_runs_into(self, sample: _Sampler, dist: float) -> bool:
+        """A line on the board runs on right up to the edge at ``dist``: a shadow on the board,
+        not its edge (2026-12-22, 22:41 run). The lines stay a margin inside the real edge and
+        turn with it: just before it there is only bare paper, or a line running across."""
+        half = SHADOW_COLS_M
+        xs = dist - np.linspace(SHADOW_NEAR_M, SHADOW_FAR_M, SHADOW_ROWS)
+        ys = np.arange(-half, half + 1e-9, 0.001)
+        X, Y = np.meshgrid(xs, ys, indexing="ij")
+        uv, ok = sample.model.ground_to_pixel(np.stack([X.ravel(), Y.ravel()], axis=1))
+        if not ok.all():
+            return False
+        rows = cv2.remap(sample.image, uv[:, 0].reshape(X.shape).astype(np.float32),
+                         uv[:, 1].reshape(X.shape).astype(np.float32), cv2.INTER_LINEAR)
+        if rows.ndim == 3:
+            rows = rows.max(axis=2)
+        paper = cv2.morphologyEx(rows, cv2.MORPH_CLOSE, np.ones((1, SHADOW_LINE_PX), np.uint8))
+        dark = (paper.astype(np.float32) - rows) / np.maximum(paper, 30.0) > SHADOW_LINE_DARK
+        # the same line from row to row, running forward; one row may miss it
+        k = np.ones((1, 2 * SHADOW_SHIFT_PX + 1), np.uint8)
+        last = [np.zeros((1, len(ys)), np.uint8)] * 2
+        most = 0
+        for r in dark:
+            before = np.maximum(cv2.dilate(last[1], k), cv2.dilate(last[0], k, iterations=2))
+            last = [last[1], np.where(r, before + 1, 0).astype(np.uint8)]
+            most = max(most, int(last[1].max()))
+        return most >= SHADOW_ROWS - 1
+
+    def _front_edge(self, sample: _Sampler) -> tuple[float, float, float] | None:
+        """The nearest wide straight front ahead where the picture steps down from paper to
+        floor, in the color that shows it best. Same answer as ``edge_ahead``."""
+        if sample.image.ndim != 3:
+            return None
+        mapx, mapy, eta, row, row_ok = _front_maps(sample.model.cfg, *sample.image.shape[1::-1])
+        view = cv2.remap(sample.image, mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        view = cv2.morphologyEx(view, cv2.MORPH_CLOSE, np.ones((FRONT_CLOSE, 1), np.uint8))
+        paper = view.reshape(len(FRONT_RHO), FRONT_COLS, FRONT_SUB, 3).astype(np.float32).mean(axis=2)
+        cum = np.concatenate([np.zeros((1, FRONT_COLS, 3), np.float32), np.cumsum(paper, axis=0)])
+        n, gap = FRONT_ROWS, FRONT_GAP
+        i = np.arange(n + gap, len(FRONT_RHO) - n - gap)
+        near = (cum[i + gap + n] - cum[i + gap]) / n
+        far = (cum[i - gap] - cum[i - gap - n]) / n
+        step = np.zeros_like(paper)
+        step[i] = (near - far) / np.maximum(near, 30.0)
+        # along every line tried (angle, distance): how much each column falls there
+        fall = np.where(row_ok[..., None], step[row, np.arange(FRONT_COLS)], 0.0)     # angle, row, column, color
+        shows = fall >= FRONT_STEP
+        c = FRONT_COLS // 2
+        mid = np.abs(eta) <= FRONT_MID
+        left = (np.cumsum(~shows[:, :, c:], axis=2) <= 1).sum(axis=2)
+        right = (np.cumsum(~shows[:, :, c::-1], axis=2) <= 1).sum(axis=2)
+        score = fall[:, :, mid].mean(axis=2)
+        score[(shows[:, :, mid].mean(axis=2) < FRONT_MID_SHARE) | (left + right < FRONT_MIN_COLS)
+              | (score < FRONT_MEAN)] = 0.0
+        best = score.max(axis=(0, 2))
+        rows = np.flatnonzero(best > FRONT_SHARE * best.max())
+        if not rows.size:
+            return None
+        # the nearest front: from where it first shows, on up to its strongest row
+        j, last = int(rows[-1]), -1
+        while j != last:
+            last = j
+            lo = max(0, j - n - gap)
+            j = lo + int(np.argmax(best[lo:j + 1]))
+        a, ch = np.unravel_index(int(np.argmax(score[:, j])), score[:, j].shape)
+        if a in (0, len(FRONT_DEG) - 1):
+            return None                       # slants more than was tried: its distance is a guess
+        dist = float(1.0 / FRONT_RHO[j])
+        # the board goes on to the side where the front still shows further out
+        y = eta * dist
+        out = [float(np.median(fall[a, j, m, ch])) if m.sum() >= 2 else 0.0
+               for m in ((sgn * y >= FRONT_SIDE_M[0]) & (sgn * y <= FRONT_SIDE_M[1]) for sgn in (1.0, -1.0))]
+        side = 0.0
+        if max(out) >= FRONT_STEP and min(out) < FRONT_SIDE_SHARE * max(out):
+            side = 1.0 if out[0] > out[1] else -1.0
+        return dist, side, 90.0 - abs(float(FRONT_DEG[a]))
+
+    def _mask_edge(self, sample: _Sampler) -> tuple[float, float, float] | None:
+        """``edge_ahead`` from the board mask."""
+        xs = np.arange(EDGE_NEAR_M, EDGE_FAR_M, BEV_RES)
+        hits = []
+        for y in EDGE_COLS:
+            _, ok, floor = sample.with_floor(np.stack([xs, np.full_like(xs, y)], axis=1))
+            f = np.flatnonzero(ok & floor)
+            if f.size:
+                hits.append((y, self._edge_exact(sample, float(xs[f[0]]), y)))
+        near = [x for y, x in hits if abs(y) <= 0.016]
+        if len(near) < 2:
+            return None
+        dist = float(np.median(near))
+        h = np.array(hits)
+        slopes = [(b[1] - a[1]) / (b[0] - a[0]) for i, a in enumerate(h) for b in h[i + 2:]]
+        across = 90.0 - math.degrees(math.atan(abs(float(np.median(slopes))))) if slopes else 0.0
+        ys = np.arange(0.0, EDGE_SIDE_M, BEV_RES)
+        room = {1.0: [], -1.0: []}
+        for back in (0.03, 0.045, 0.06):
+            for sgn, out in room.items():
+                pts = np.stack([np.full_like(ys, max(dist - back, 0.05)), sgn * ys], axis=1)
+                _, ok, floor = sample.with_floor(pts)
+                f = np.flatnonzero(floor | ~ok)
+                out.append(float(ys[f[0]]) if f.size else EDGE_SIDE_M)
+        more = float(np.median(room[1.0]) - np.median(room[-1.0]))
+        return dist, (math.copysign(1.0, more) if abs(more) >= EDGE_SIDE_MORE_M else 0.0), across
+
+    def _edge_exact(self, sample: _Sampler, x: float, y: float) -> float:
+        """The board's edge near (x, y), read from the full picture. The board mask is coarse
+        (160 x 90) and puts a far edge up to 10 cm too close (2026-12-22): from there, look
+        up the picture for the sharpest change from paper to floor, thin lines closed away."""
+        model, img = sample.model, sample.image
+        k = img.shape[0] / 720.0
+        uv, ok = model.ground_to_pixel(np.array([[x, y]]))
+        if not ok[0]:
+            return x
+        v0 = int(round(uv[0, 1]))
+        lo, hi = max(v0 - int(EDGE_UP_PX * k), 0), min(v0 + int(EDGE_DOWN_PX * k), img.shape[0])
+        # the ground column's own pixels (it leans in the picture)
+        gx = np.arange(max(x - 0.05, EDGE_NEAR_M), EDGE_FAR_M + 0.25, 0.004)
+        g, gok = model.ground_to_pixel(np.stack([gx, np.full_like(gx, y)], axis=1))
+        g, gx = g[gok], gx[gok]
+        if len(g) < 5:
+            return x
+        rows = np.arange(lo, hi)
+        o = np.argsort(g[:, 1])
+        cols = np.interp(rows, g[o, 1], g[o, 0])
+        strip = cv2.remap(img, cols.astype(np.float32).reshape(-1, 1), rows.astype(np.float32).reshape(-1, 1),
+                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        size = max(3, int(EDGE_CLOSE_PX * k) | 1)
+        strip = cv2.morphologyEx(strip, cv2.MORPH_CLOSE, np.ones((size, 1), np.uint8)).reshape(len(rows), -1)
+        n = max(2, int(5 * k))
+        if len(rows) < 2 * n + 2:
+            return x
+        cum = np.vstack([np.zeros((1, strip.shape[1])), np.cumsum(strip.astype(np.float64), axis=0)])
+        i = np.arange(n, len(rows) - n)
+        step = np.abs((cum[i] - cum[i - n]) - (cum[i + n] - cum[i])).sum(axis=1) / n
+        j = int(np.argmax(step))
+        if step[j] < EDGE_STEP:
+            return x
+        return float(np.interp(rows[i[j]], g[o, 1], gx[o]))
 
     def _corner(self, sample: _Sampler, turn: float) -> LaneTrack:
         """No lane starts in front of the car: inside a 90-degree corner the camera sees
