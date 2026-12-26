@@ -295,27 +295,31 @@ class LiveLaneFinder:
                  far_m: float = 0.45, max_shift_m: float = 0.008, max_misses: int = 4,
                  max_kappa: float = 30.0, middle_gap_max_m: float = 0.026) -> None:
         self.camera = camera
-        self.lane = lane
-        self.contrast = contrast
         self.far_m = far_m
         self.max_shift = max_shift_m
         self.max_misses = max_misses
-        # the dashed middle is never missing longer than this many steps; a 'middle'
-        # missing longer is not the middle (lane read one line over)
-        self.mid_gap_steps = int(math.ceil(middle_gap_max_m / STEP_M - 1e-9))
-        self.mid_gap_m = middle_gap_max_m
         self.max_kappa = max_kappa        # sharpest middle-line bend followed (1/m)
-        self.w_min = lane.half_width_min_m
-        self.w_max = lane.half_width_max_m
+        self.tune(lane, contrast, middle_gap_max_m)
         half = self.w_max + SIDE_PAD_M + 0.02
         self._u = np.arange(-half, half + 1e-9, SAMPLE_M)
         self._uw = np.arange(-0.18, 0.18 + 1e-9, SAMPLE_M)      # start rows: wider
         self._pad = int(round(SIDE_PAD_M / SAMPLE_M))
-        self._start_widths = np.unique(np.round(np.concatenate([
-            np.arange(self.w_min, self.w_max + 1e-9, 0.0075), [lane.half_width_m]]), 4))
         self.last_ms = 0.0
         self.last_sample: "_Sampler | None" = None
         self.last_mode = ""
+
+    def tune(self, lane: LaneConfig, contrast: float, middle_gap_max_m: float) -> None:
+        """Settings that differ between boards; may change while driving, between two frames."""
+        self.lane = lane
+        self.contrast = contrast
+        # the dashed middle is never missing longer than this many steps; a 'middle'
+        # missing longer is not the middle (lane read one line over)
+        self.mid_gap_steps = int(math.ceil(middle_gap_max_m / STEP_M - 1e-9))
+        self.mid_gap_m = middle_gap_max_m
+        self.w_min = lane.half_width_min_m
+        self.w_max = lane.half_width_max_m
+        self._start_widths = np.unique(np.round(np.concatenate([
+            np.arange(self.w_min, self.w_max + 1e-9, 0.0075), [lane.half_width_m]]), 4))
 
     # -- one profile ---------------------------------------------------------------
     def _profile(self, sample: _Sampler, p: FloatArray, n: FloatArray, wide: bool = False
