@@ -157,6 +157,11 @@ class App:
                 log.exception("error while stopping", extra={"part": type(part).__name__})
         self.drive.close()
         self.recorder.close()
+        report = getattr(self.pilot, "settings_report", None)
+        text = report() if callable(report) else ""
+        if text:
+            print(text)
+            (self.recorder.run_dir / "settings.txt").write_text(text, encoding="utf-8")
 
     def summary(self) -> RunSummary:
         status = self.loop.status
@@ -245,5 +250,8 @@ class App:
             cv2.namedWindow("RC Auto-Driver", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
             w, h = _fit_screen(img.shape[1], img.shape[0])
             cv2.resizeWindow("RC Auto-Driver", w, h)
+            on_mouse = getattr(self.pilot, "on_mouse", None)      # the live pilot's sliders
+            if callable(on_mouse):
+                cv2.setMouseCallback("RC Auto-Driver", lambda e, x, y, flags, _: on_mouse(e, x, y, flags))
             self._window_made = True
         cv2.imshow("RC Auto-Driver", img)

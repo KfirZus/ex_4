@@ -92,6 +92,19 @@ def _laps(canvas: npt.NDArray[np.uint8], pilot: "LivePilot") -> None:
             x0 + 10, y0 + 128, 0.55, white)
 
 
+def _light(canvas: npt.NDArray[np.uint8], pilot: "LivePilot") -> None:
+    """Light reading, below the timer: brightness of the board, darkness of its lines."""
+    m = pilot.light
+    x0, y0 = CAM_W - 250, 160
+    sub = canvas[y0:y0 + 84, x0:CAM_W - 10]
+    sub[:] = (sub * 0.3).astype(np.uint8)
+    text, well = m.verdict
+    col = (0, 220, 0) if well else (0, 160, 255)
+    for s, y, scale, c in ((f"LIGHT  {m.paper:3.0f} / 255", 24, 0.6, (255, 255, 255)),
+                           (f"LINES  {m.lines * 100:3.0f}% dark", 48, 0.6, (255, 255, 255)), (text, 72, 0.5, col)):
+        cv2.putText(canvas, s, (x0 + 10, y0 + y), cv2.FONT_HERSHEY_SIMPLEX, scale, c, 1, cv2.LINE_AA)
+
+
 def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
     from rc_autodrive.control.live_pilot import Lane
     from rc_autodrive.models import DriveCommand
@@ -278,7 +291,7 @@ def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDAr
         _text(canvas, f"throttle {cmd.speed:3.0f}%", (tx + gw + 10, ty + 13), 0.5)
 
     # chart: last HIST_S seconds
-    cx0, cx1, cy0, cy1 = 760, W - 16, y0 + 16, H - 34
+    cx0, cx1, cy0, cy1 = 760, W - 16, y0 + 8, y0 + 100
     cv2.rectangle(canvas, (cx0, cy0), (cx1, cy1), (70, 70, 70), 1)
     hist = list(pilot.history.copy())          # copy() is one step: the drive thread keeps adding
     if hist:
@@ -302,5 +315,7 @@ def draw_live_view(pilot: "LivePilot", image: npt.NDArray[np.uint8]) -> npt.NDAr
             cv2.polylines(canvas, [np.array(tl, np.int32)], False, (0, 200, 0), 1, cv2.LINE_AA)
     _text(canvas, f"last {HIST_S:.0f} s:  wheel (orange, up = left)   throttle (green)   "
                   "strip: lane seen / not seen / blind turn", (cx0, cy0 + 16), 0.45)
+    pilot.tuning.draw(canvas)
     _laps(canvas, pilot)
+    _light(canvas, pilot)
     return canvas

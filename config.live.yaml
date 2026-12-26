@@ -102,7 +102,7 @@ live:
   car_half_width_m: 0.022        # ASSUMED: measure the car's body width and put half here
   line_margin_m: 0.008           # paper kept between the body and a side line
   speed_max_mps: 0.17            # top speed on straights (the car slows down before corners by itself)
-  speed_min_mps: 0.15            # corners, and where the lane is unclear. Keep it low: it is what the car brakes to
+  speed_min_mps: 0.13            # corners, and where the lane is unclear. Keep it low: it is what the car brakes to
   lat_accel_mps2: 0.35           # corner speed limit: v^2 x curvature
   corner_turn_m: 0.215           # SET PER BOARD: 12-17 board 0.215; white_1 and pink_1: 0 = off (their hairpins at
                                  # the edge confuse it in the simulator). Corner at the board's edge: full lock when the edge is this far ahead as the wheels
@@ -118,7 +118,8 @@ live:
   lost_stop_s: 0.8               # no lane this long: stop, look again on still frames
   restart_frames: 3
   max_turn_rate_dps: 400.0
-  line_contrast: 0.22            # black line = this much darker than the board beside it
+  line_contrast: 0.14            # black line = this much darker than the board beside it. 0.22 lost the lines that
+                                 # smear to grey while the car turns (2026-12-25); lower sees fainter lines
   middle_gap_max_m: 0.065        # SET PER BOARD: longest gap between middle dashes + 5 mm.
                                  # white_1 and pink_1: 0.026; the newer 12-17 white board (6 cm gaps): 0.065
                                  # (brightness = the brightest color channel, so pink paper

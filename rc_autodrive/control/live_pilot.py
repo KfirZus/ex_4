@@ -53,8 +53,11 @@ from rc_autodrive.control.primitives import CarModel
 from rc_autodrive.control.race import RaceSnapshot
 from rc_autodrive.models import DriveCommand, Frame, Mode
 from rc_autodrive.perception.live_lane import LaneTrack, LiveLaneFinder
+from rc_autodrive.perception.yaw_meter import YawMeter
 from rc_autodrive.sim.car import SimCar
 from rc_autodrive.telemetry.laps import LapCounter, clock_text
+from rc_autodrive.telemetry.light import LightMeter
+from rc_autodrive.telemetry.tuning import TuningPanel
 from rc_autodrive.world.pose import Pose
 
 FloatArray = npt.NDArray[np.float64]
@@ -87,10 +90,14 @@ EDGE_SUDDEN_M = 0.07      # an edge first noticed this much too late: believed o
 EDGE_SLANT_DEG = 30.0     # an edge running less across than this is beside the car, not ahead of it
 CORNER_FULL_DEG = 80.0    # the turn already commanded brings the car this far round: enough
 CORNER_YAW_DEG = 25.0     # the turn is held at least until the car should have turned this much
+CORNER_REAL_DEG = 10.0    # ... by the video, once it shows this much of the turn
 CORNER_LANE_DEG = 5.0     # ... and the lane seen no longer points away from the turn (the old straight does)
+CORNER_OVER_DEG = 130.0   # measured from the video: the turn sent already brings the car this far round and no
+#                           lane is seen. Turning on only loses it: stop, a still picture is sharp
 CORNER_CLEAR_S = 0.3      # ... or, this long after the turn shows, a straight lane with no edge near
 STRAIGHT_DEG = 20.0       # lane ahead bending less than this: a straight, top speed allowed
 STRAIGHT_KAPPA = 0.3      # ... while steering less than this share of full lock
+SLIDER_RECT = (760, 740, 904)     # where the sliders are in the window: x, y, width
 KICK_S = 0.4              # start-up throttle held this long after the model starts rolling
 
 
@@ -178,12 +185,16 @@ class LivePilot:
         self.cmd_delay = max(0.0, self.lc.latency_s - self.lc.video_delay_s)
         self.finder = LiveLaneFinder(cfg.camera, cfg.lane, self.lc.line_contrast, self.lc.view_far_m,
                                      middle_gap_max_m=self.lc.middle_gap_max_m)
+        self.yaw_meter = YawMeter(cfg.camera)      # how far the car really turned in a corner
         self._shadow_cfg = replace(cfg.simcar, speed_noise=0.0, steer_noise=0.0, command_delay_s=0.0,
                                    video_delay_s=0.0, battery=1.0, seed=0)
         self.stats = LiveStats()
         self.stops: list[int] = []          # the scenario runner counts these
         self.finished = False
         self.stop_reason = ""
+        self.tuning = TuningPanel(cfg, SLIDER_RECT)     # the sliders in the window
+        self.tuned: list[tuple[int, str, float | str]] = []     # (frame, setting, value) changed while running
+        self.light = LightMeter()
         self.lap_counter = LapCounter()     # kept after a stop, so the window still shows the result
         self._reset()
 
@@ -257,6 +268,13 @@ class LivePilot:
     # -- the pilot -------------------------------------------------------------------
     def decide(self, frame: Frame, race: RaceSnapshot) -> PilotOutput:
         now = self.clock()
+        new = self.tuning.take()
+        if new is not None:
+            self._tune(new, frame.index)
+        try:
+            self.light.update(frame.full_image)
+        except cv2.error:
+            log.exception("light reading failed")
         if race.mode is not Mode.AUTO:
             if self.phase != Phase.IDLE:
                 lap = self.lap_counter
@@ -317,6 +335,11 @@ class LivePilot:
                 self._note_curve(track, now)
 
         self._edge = self._edge_rest(now, self._odo_at(t_taken))
+        if self.phase == Phase.CORNER:
+            try:
+                self.yaw_meter.update(frame.full_image, frame.arrived_at)
+            except cv2.error:                     # then the car model's turn is used
+                log.exception("yaw meter failed")
 
         # 2. the lane where the car will be when this command lands
         lane = self.memory.moved(pose_act) if self._memory_ok(now) and self.memory is not None else None
@@ -411,6 +434,30 @@ class LivePilot:
                           "level": ahead * 100.0})
         return out
 
+    def _tune(self, values: dict[str, float | str], frame: int) -> None:
+        """Settings changed on the window's sliders: used from this frame on."""
+        for section in (self.cfg.live, self.cfg.lane):
+            for key, v in values.items():
+                if getattr(section, key, v) != v:
+                    self.tuned.append((frame, key, v))
+        self.cfg = self.tuning.apply(self.cfg, values)
+        self.lc = self.cfg.live
+        self.finder.tune(self.cfg.lane, self.lc.line_contrast, self.lc.middle_gap_max_m)
+        if self.lc.corner_turn_m <= 0:            # edge corners switched off
+            self._edges.clear()
+            self._edge_sides.clear()
+
+    def on_mouse(self, event: int, x: int, y: int, flags: int) -> None:
+        self.tuning.on_mouse(event, x, y, flags)
+
+    def settings_report(self) -> str:
+        """What was changed on the sliders in this run ('' = nothing)."""
+        if not self.tuned:
+            return ""
+        left = self.tuning.summary() or "(all back at the config file's values)"
+        return ("to keep these settings, put them in the config file:\n" + left + "\n\nchanges, by frame:\n"
+                + "\n".join(f"{f} {k} {v}" for f, k, v in self.tuned) + "\n")
+
     # -- corners at the board's edge ----------------------------------------------------
     def _edge_rest(self, now: float, odo_taken: float) -> tuple[float, float, float] | None:
         """The board's edge ahead, over the last frames: (distance left when the command sent
@@ -446,20 +493,32 @@ class LivePilot:
             self.phase = Phase.CORNER
             self._corner_sign = self._blind_sign = e[1]
             self._corner_since, self._corner_yaw = now, act.yaw
+            self.yaw_meter.start()
             return True
         if now - self._corner_since > BLIND_MAX_S:
             self.phase = Phase.BLIND                  # its own time limit has long passed: stops
             self._blind_since = self._corner_since
             return False
+        turned = math.degrees(taken.yaw - self._corner_yaw) * self._corner_sign
+        coming = math.degrees(act.yaw - self._corner_yaw) * self._corner_sign
+        if self.yaw_meter.ok:
+            # the real car turns faster or slower than the model (battery, floor): go by the video
+            real = math.degrees(self.yaw_meter.turned) * self._corner_sign
+            rate = math.degrees(self.yaw_meter.rate) * self._corner_sign
+            if real > CORNER_REAL_DEG and rate > 0.0:      # the turn shows in the picture
+                turned, coming = real, real + rate * self.lc.latency_s
+                if coming > CORNER_OVER_DEG and not seen:
+                    self.phase = Phase.BLIND
+                    self._blind_since = -1e9               # out of time: decide() stops the car ...
+                    self._blind_sign = -self._corner_sign  # ... and looks back the other way
+                    return False
         if self._good_run < self.lc.restart_frames or not seen or len(track.center) < 3:
             return True
-        turned = math.degrees(taken.yaw - self._corner_yaw) * self._corner_sign
         v = track.center[min(4, len(track.center) - 1)] - track.center[0]
         points = math.degrees(math.atan2(v[1], v[0])) * self._corner_sign     # + = into the turn
         # the model may be wrong about how far the car turned: a lane straight ahead with no
         # edge near, once the turn has had time to show in the picture, ends it as well; so
         # does any lane once the turn already commanded should bring the car round
-        coming = math.degrees(act.yaw - self._corner_yaw) * self._corner_sign
         open_ahead = (self._edge is None or self._edge[2] < EDGE_SLANT_DEG
                       or self._edge[0] > self.lc.corner_turn_m + self.lc.corner_slow_m)
         clear = open_ahead and (coming >= CORNER_FULL_DEG or (
